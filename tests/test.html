@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Skinport scanner: fee math and tier tests</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; background: #0d1117; color: #e6edf3; }
+  h1 { font-size: 18px; }
+  .pass { color: #3fb950; } .fail { color: #f85149; font-weight: 600; }
+  pre { margin: 0 0 0 1.5em; color: #f85149; white-space: pre-wrap; }
+  #sum { font-weight: 700; margin: 12px 0; }
+</style>
+</head>
+<body>
+<h1>Skinport scanner: fee math, tiers, guards, decoding</h1>
+<p>Open this file in a browser. It loads the userscript in test mode (no hooks, no panel) and runs the same cases as <code>node tests/run-tests.js</code>.</p>
+<div id="sum">running…</div>
+<div id="out"></div>
+<script>window.__SPDS_TEST__ = true;</script>
+<script src="../skinport-deal-scanner.user.js"></script>
+<script src="cases.js"></script>
+<script>
+  const results = SPDSCases.run(window.SPDSCore);
+  const out = document.getElementById('out');
+  let failed = 0;
+  for (const r of results) {
+    const d = document.createElement('div');
+    d.className = r.ok ? 'pass' : 'fail';
+    d.textContent = (r.ok ? 'PASS ' : 'FAIL ') + r.name;
+    out.appendChild(d);
+    if (!r.ok) { failed++; const p = document.createElement('pre'); p.textContent = r.err; out.appendChild(p); }
+  }
+  document.getElementById('sum').textContent = (results.length - failed) + '/' + results.length + ' passed';
+  document.getElementById('sum').className = failed ? 'fail' : 'pass';
+</script>
+</body>
+</html>

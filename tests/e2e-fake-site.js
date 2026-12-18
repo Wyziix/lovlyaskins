@@ -1,0 +1,261 @@
+/* End-to-end test of the userscript on a FAKE Skinport-like site (not the real one).
+ * Checks wiring: network hooks -> pricing -> tiers -> hide/badges -> alerts -> buyer modes.
+ * The real site's markup and data still have to be confirmed in your browser.
+ *
+ * Needs: npm i ws   (and Playwright with Chromium)
+ * Run:   node tests/e2e-fake-site.js
+ */
+const http = require('http');
+const path = require('path');
+const fs = require('fs');
+const { WebSocketServer } = require('ws');
+const { chromium } = require('playwright');
+const { mpEncode } = require('./cases.js');
+
+const SCRIPT = path.join(__dirname, '..', 'skinport-deal-scanner.user.js');
+
+const sale = (id, name, title, priceC, sugC, extra) => Object.assign({
+  saleId: id, appid: 730, marketHashName: name, marketName: title, url: name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+  salePrice: priceC, suggestedPrice: sugC, currency: 'EUR', wear: 0.2, lock: null,
+}, extra || {});
+const A = sale(1001, 'AK-47 | Redline (Field-Tested)', 'Redline', 1000, 2000);           // sure (live via ws text)
+const B = sale(1002, 'AWP | Asiimov (Field-Tested)', 'Asiimov', 3000, 3200);              // hide
+const C = sale(1003, 'M4A1-S | Printstream (Minimal Wear)', 'Printstream', 5000, 8000);   // alert (low volume)
+const D = sale(1004, 'Glock-18 | Fade (Factory New)', 'Fade', 50000, 100000);             // alert, binary frame only, no card
+const E = sale(1005, 'P250 | Sand Dune (Field-Tested)', 'Sand Dune', 3, 4);               // hide (too cheap)
+const F = sale(1006, 'MP9 | Hydra (Field-Tested)', 'Hydra', 900, 950);                    // hide
+
+const hist = (name, m7, v7, m30, m1, v1) => ({
+  market_hash_name: name, currency: 'EUR',
+  last_24_hours: { median: m1, volume: v1 }, last_7_days: { median: m7, volume: v7 }, last_30_days: { median: m30, volume: v7 * 4 }, last_90_days: {},
+});
+const HISTORY = [
+  hist(A.marketHashName, 20, 30, 20, 20, 5),
+  hist(B.marketHashName, 31, 40, 31, 31, 6),
+  hist(C.marketHashName, 75, 2, 75, 75, 0),
+  hist(D.marketHashName, 1000, 1, 1000, null, 0),
+  hist(E.marketHashName, 0.04, 100, 0.04, 0.04, 20),
+  hist(F.marketHashName, 9.5, 50, 9.5, 9.5, 8),
+];
+const ITEMS = [
+  { market_hash_name: A.marketHashName, currency: 'EUR', min_price: 18, suggested_price: 20, quantity: 12 },
+  { market_hash_name: B.marketHashName, currency: 'EUR', min_price: 30, suggested_price: 32, quantity: 40 },
+];
+
+const euro = (c) => (c / 100).toFixed(2).replace('.', ',') + ' €';
+const HEADER = '<header><a class="cart" href="/ru/cart">Корзина <span id="cc">0</span></a></header>' +
+  '<script>function updCart(){document.getElementById("cc").textContent=JSON.parse(localStorage.cart||"[]").length}updCart()</script>';
+
+const MARKET = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Маркет</title></head><body>${HEADER}
+<div class="grid" style="display:grid;grid-template-columns:repeat(4,220px);gap:8px"></div>
+<script>
+const grid = document.querySelector('.grid');
+const euro = ${euro.toString()};
+function card(s) {
+  const d = document.createElement('div'); d.className = 'ItemPreview'; d.style.cssText = 'height:200px;border:1px solid #ccc;padding:8px';
+  d.innerHTML = '<a class="ItemPreview-link" href="/ru/item/' + s.url + '/' + s.saleId + '"><div>Мгновенно</div><div class="price">' + euro(s.salePrice) +
+    '</div><div>-' + Math.round((1 - s.salePrice / s.suggestedPrice) * 100) + '%</div><div>Референтная цена ' + euro(s.suggestedPrice) + '</div><div>' + s.marketName + '</div></a>' +
+    '<button class="cartbtn">В корзину</button>';
+  d.querySelector('.cartbtn').onclick = () => { const c = JSON.parse(localStorage.cart || '[]'); c.push(s); localStorage.cart = JSON.stringify(c); updCart(); };
+  return d;
+}
+fetch('/api/browse/730?sort=date&order=desc').then(r => r.json()).then(j => j.items.forEach(s => grid.appendChild(card(s))));
+const ws = new WebSocket('ws://' + location.host + '/socket.io/?EIO=4&transport=websocket');
+ws.binaryType = 'arraybuffer';
+ws.onmessage = (e) => {
+  if (typeof e.data === 'string' && e.data.startsWith('42')) {
+    const [ev, p] = JSON.parse(e.data.slice(2));
+    if (ev === 'saleFeed' && p.eventType === 'listed') p.sales.forEach(s => grid.prepend(card(s)));
+  }
+};
+</script></body></html>`;
+
+const CART = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>Корзина</title></head><body>${HEADER}
+<div id="items"></div><div>Способ оплаты: Баланс Skinport</div><button id="pay">Оплатить</button><div id="res"></div>
+<script>
+const items = JSON.parse(localStorage.cart || '[]');
+const euro = ${euro.toString()};
+document.getElementById('items').textContent = items.map(s => s.marketName + ' ' + euro(s.salePrice)).join(' | ');
+document.getElementById('pay').textContent = 'Оплатить ' + euro(items.reduce((a, s) => a + s.salePrice, 0));
+document.getElementById('pay').onclick = () => {
+  localStorage.paidClicks = String(Number(localStorage.paidClicks || 0) + 1);
+  if (localStorage['fake.captcha']) {
+    const f = document.createElement('iframe'); f.title = 'hCaptcha challenge'; f.src = 'about:blank'; document.body.appendChild(f);
+  } else {
+    setTimeout(() => { document.getElementById('res').textContent = 'Спасибо! Покупка завершена.'; localStorage.cart = '[]'; updCart(); }, 300);
+  }
+};
+</script></body></html>`;
+
+// GM_* stubs backed by localStorage, so state survives page loads like Tampermonkey storage.
+const GM_STUBS = `
+(() => {
+  const load = () => JSON.parse(localStorage.getItem('__gm') || '{}');
+  window.GM_getValue = (k) => { const v = load()[k]; return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); };
+  window.GM_setValue = (k, v) => { const s = load(); s[k] = v; localStorage.setItem('__gm', JSON.stringify(s)); };
+  window.GM_notification = (d) => { const n = JSON.parse(localStorage.getItem('__notes') || '[]'); n.push(d.title + ' | ' + d.text); localStorage.setItem('__notes', JSON.stringify(n)); };
+  window.GM_xmlhttpRequest = (o) => {
+    if (localStorage['fake.apiDown']) { setTimeout(() => o.onload && o.onload({ status: 503, responseText: '' }), 10); return; }
+    const u = o.url.replace('https://api.skinport.com', location.origin + '/mockapi');
+    fetch(u, { method: o.method, body: o.data }).then((r) => r.text().then((t) => o.onload && o.onload({ status: r.status, responseText: t })))
+      .catch(() => o.onerror && o.onerror());
+  };
+  window.unsafeWindow = window;
+})();`;
+
+function startServer() {
+  const server = http.createServer((req, res) => {
+    const json = (o) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(o)); };
+    const html = (s) => { res.setHeader('content-type', 'text/html; charset=utf-8'); res.end(s); };
+    if (req.url.startsWith('/api/browse')) return json({ success: true, items: [B, C, E, F] });
+    if (req.url.startsWith('/mockapi/v1/sales/history')) return json(HISTORY);
+    if (req.url.startsWith('/mockapi/v1/items')) return json(ITEMS);
+    if (req.url.startsWith('/ru/market')) return html(MARKET);
+    if (req.url.startsWith('/ru/cart')) return html(CART);
+    return html('<!doctype html><title>blank</title>');
+  });
+  const wss = new WebSocketServer({ server });
+  wss.on('connection', (ws) => {
+    ws.send('0{"sid":"x","upgrades":[],"pingInterval":25000,"pingTimeout":20000}');
+    ws.send('40{"sid":"y"}');
+    setTimeout(() => ws.send('42' + JSON.stringify(['saleFeed', { eventType: 'listed', sales: [A] }])), 1500);
+    setTimeout(() => ws.send(Buffer.from(mpEncode({ type: 2, data: ['saleFeed', { eventType: 'listed', sales: [D] }], nsp: '/' }))), 2000);
+  });
+  return new Promise((r) => server.listen(0, () => r(server)));
+}
+
+let failures = 0;
+const check = (name, cond, extra) => { console.log((cond ? 'PASS ' : 'FAIL ') + name + (cond || extra === undefined ? '' : '  -> ' + JSON.stringify(extra))); if (!cond) failures++; };
+
+async function scenario(browser, base, name, gmSeed, extraLocal, fn) {
+  console.log('\n== ' + name);
+  const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 }, deviceScaleFactor: process.env.SHOT ? 2 : 1 });
+  await ctx.addInitScript(GM_STUBS);
+  // the helper page /blank (used to seed storage) must not run the userscript
+  await ctx.addInitScript("if (location.pathname !== '/blank') {\n" + fs.readFileSync(SCRIPT, 'utf8') + '\n}');
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(String(e)));
+  page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
+  await page.goto(base + '/blank');
+  await page.evaluate(([gm, extra]) => { localStorage.clear(); localStorage.setItem('__gm', JSON.stringify(gm)); for (const [k, v] of Object.entries(extra)) localStorage.setItem(k, v); }, [gmSeed, extraLocal || {}]);
+  await page.goto(base + '/ru/market');
+  await fn(page);
+  check('no page errors', errors.length === 0, errors);
+  await ctx.close();
+}
+
+const gm = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('__gm') || '{}'));
+const notes = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('__notes') || '[]'));
+const cardAttr = (page, id, attr) => page.evaluate(([id, attr]) => { const a = document.querySelector('a[href$="/' + id + '"]'); return a ? a.closest('.ItemPreview').getAttribute(attr) : 'NO CARD'; }, [id, attr]);
+const panelText = (page) => page.evaluate(() => { const h = document.getElementById('spds-host'); if (!h || !h.shadowRoot) return ''; return [...h.shadowRoot.children].filter((e) => e.tagName !== 'STYLE').map((e) => e.textContent).join(' '); });
+const badge = (page, id) => page.evaluate((id) => { const a = document.querySelector('a[href$="/' + id + '"]'); const b = a && a.closest('.ItemPreview').querySelector('.spds-badge'); return b ? b.textContent : null; }, id);
+
+(async () => {
+  const server = await startServer();
+  const base = 'http://localhost:' + server.address().port;
+  const browser = await chromium.launch();
+
+  await scenario(browser, base, 'dry-run: hide, badges, alerts, would-buy log, kill switch', { cfg: {} }, null, async (page) => {
+    await page.locator('#spds-host >> text=ARM SOUND').click();
+    await page.waitForFunction(() => document.querySelector('a[href$="/1001"]'), null, { timeout: 8000 });
+    await page.waitForTimeout(2500);
+    check('A (sure) visible with SURE badge', (await badge(page, 1001) || '').startsWith('SURE'), await badge(page, 1001));
+    check('A highlighted', (await cardAttr(page, 1001, 'data-spds-hl')) === '1');
+    check('B hidden (small discount)', (await cardAttr(page, 1002, 'data-spds-hide')) === '1');
+    check('C visible as DEAL (low volume) from network data', /^DEAL -33/.test(await badge(page, 1003) || '') && (await cardAttr(page, 1003, 'data-spds-hide')) === null, await badge(page, 1003));
+    check('E hidden (too cheap)', (await cardAttr(page, 1005, 'data-spds-hide')) === '1');
+    check('F hidden', (await cardAttr(page, 1006, 'data-spds-hide')) === '1');
+    const g = await gm(page);
+    const wb = (g.log || []).filter((e) => e.result === 'would-buy');
+    check('dry-run logged exactly one would-buy for A', wb.length === 1 && wb[0].saleId === '1001', g.log);
+    check('would-buy has expected profit', wb[0] && wb[0].profitC === 591 && wb[0].refC === 1800, wb[0]);
+    check('nothing added to cart in dry-run', (await page.textContent('#cc')) === '0');
+    const n = await notes(page);
+    check('desktop notifications for A, C and binary-only D', n.some((x) => x.startsWith('SURE deal €10.00')) && n.some((x) => x.includes('Printstream')) && n.some((x) => x.includes('Glock-18 | Fade')), n);
+    check('no page-only alert when network data exists', !n.some((x) => /page only/.test(x)), n);
+    if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
+    const panel = await panelText(page);
+    check('panel shows DRY-RUN, ARMED, ALARM', /DRY-RUN/.test(panel) && /ARMED/.test(panel) && /ALARM/.test(panel), panel.slice(0, 200));
+    check('panel health OK', /Health: OK/.test(panel), panel.slice(0, 400));
+    const titles = [];
+    for (let i = 0; i < 4; i++) { titles.push(await page.title()); await page.waitForTimeout(450); }
+    check('title flashes', titles.some((x) => /!!!/.test(x)), titles);
+    await page.locator('#spds-host >> text=ACKNOWLEDGE').click();
+    await page.waitForTimeout(400);
+    check('acknowledge stops alarm', !/ALARM/.test(await panelText(page)));
+    await page.locator('#spds-host >> text=Show all: off').click();
+    await page.waitForTimeout(500);
+    check('show all reveals hidden cards (dimmed)', (await cardAttr(page, 1002, 'data-spds-hide')) === null && (await cardAttr(page, 1002, 'data-spds-dim')) === '1');
+    await page.keyboard.press('Control+Shift+K');
+    await page.waitForTimeout(400);
+    check('Ctrl+Shift+K kills auto-buy', (await gm(page)).cfg.autobuyEnabled === false);
+    check('panel shows AUTO-BUY OFF', /AUTO-BUY OFF/.test(await panelText(page)));
+  });
+
+  await scenario(browser, base, 'rehearsal: add to cart, open cart, stop before paying', { cfg: { buyMode: 'rehearsal' } }, null, async (page) => {
+    await page.waitForURL(/\/ru\/cart/, { timeout: 12000 });
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('__gm') || '{}')['buy.rehearsalOk'], null, { timeout: 8000 });
+    const g = await gm(page);
+    check('rehearsalOk saved with pay button label', g['buy.rehearsalOk'] && /Оплатить/.test(g['buy.rehearsalOk'].pay), g['buy.rehearsalOk']);
+    check('log result rehearsal-ok', (g.log || []).some((e) => e.result === 'rehearsal-ok' && e.saleId === '1001'), g.log);
+    check('pay NOT clicked', (await page.evaluate(() => localStorage.paidClicks || '0')) === '0');
+    check('pay button highlighted', (await page.getAttribute('#pay', 'data-spds-hl')) === '1');
+    check('buy state cleared', !g['buy.state']);
+  });
+
+  await scenario(browser, base, 'live: buys from balance when nothing unexpected shows up',
+    { cfg: { buyMode: 'live' }, 'buy.rehearsalOk': { t: 1 } }, null, async (page) => {
+      await page.waitForURL(/\/ru\/cart/, { timeout: 12000 });
+      await page.waitForFunction(() => (JSON.parse(localStorage.getItem('__gm') || '{}').log || []).some((e) => e.result === 'bought' || e.result === 'stopped'), null, { timeout: 15000 });
+      const g = await gm(page);
+      const e = g.log.find((x) => x.saleId === '1001');
+      check('log result bought', e && e.result === 'bought', g.log);
+      check('pay clicked once', (await page.evaluate(() => localStorage.paidClicks)) === '1');
+      check('spend recorded', (g['attempts.live-paid'] || []).length === 1);
+      check('BOUGHT notification', (await notes(page)).some((x) => x.startsWith('BOUGHT €10.00')));
+    });
+
+  await scenario(browser, base, 'live: captcha after paying -> stop and alarm',
+    { cfg: { buyMode: 'live' }, 'buy.rehearsalOk': { t: 1 } }, { 'fake.captcha': '1' }, async (page) => {
+      await page.waitForURL(/\/ru\/cart/, { timeout: 12000 });
+      await page.waitForFunction(() => (JSON.parse(localStorage.getItem('__gm') || '{}').log || []).some((e) => e.result === 'bought' || e.result === 'stopped'), null, { timeout: 15000 });
+      const g = await gm(page);
+      const e = g.log.find((x) => x.saleId === '1001');
+      check('log result stopped with captcha reason', e && e.result === 'stopped' && /frame: .*hCaptcha/.test(e.note), e);
+      check('BUY STOPPED notification', (await notes(page)).some((x) => x.startsWith('BUY STOPPED')));
+      await page.waitForTimeout(600);
+      check('alarm active', /ALARM/.test(await panelText(page)));
+    });
+
+  await scenario(browser, base, 'live: cart not empty -> refuses to start',
+    { cfg: { buyMode: 'live' }, 'buy.rehearsalOk': { t: 1 } }, { cart: JSON.stringify([F]) }, async (page) => {
+      await page.waitForFunction(() => (JSON.parse(localStorage.getItem('__gm') || '{}').log || []).some((e) => e.result === 'stopped'), null, { timeout: 12000 });
+      const g = await gm(page);
+      check('stopped: cart is not empty', /cart is not empty/.test(g.log.find((x) => x.result === 'stopped').note), g.log);
+      check('stayed on market page', /\/ru\/market/.test(page.url()));
+    });
+
+  await scenario(browser, base, 'price API down: nothing hidden, clear error, no buying', { cfg: {} }, { 'fake.apiDown': '1' }, async (page) => {
+    await page.waitForFunction(() => document.querySelector('a[href$="/1001"]'), null, { timeout: 8000 });
+    await page.waitForTimeout(2500);
+    check('B not hidden while price data is missing', (await cardAttr(page, 1002, 'data-spds-hide')) === null);
+    const t = await panelText(page);
+    check('panel shows sales data error', /No Skinport sales data yet: HTTP 503/.test(t), t.slice(0, 300));
+    check('no would-buy without price data', !((await gm(page)).log || []).some((e) => e.result === 'would-buy'));
+  });
+
+  await scenario(browser, base, 'switching to live without a rehearsal is refused', { cfg: {} }, null, async (page) => {
+    page.on('dialog', (d) => d.accept());
+    await page.locator('#spds-host').getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.locator('#spds-host select[data-key="buyMode"]').selectOption('live');
+    await page.locator('#spds-host >> text=Save settings').click();
+    await page.waitForTimeout(400);
+    check('mode stays dry', (await gm(page)).cfg.buyMode === 'dry');
+  });
+
+  await browser.close();
+  server.close();
+  console.log('\n' + (failures ? failures + ' check(s) FAILED' : 'all checks passed'));
+  process.exitCode = failures ? 1 : 0;
+})().catch((e) => { console.error(e); process.exit(1); });
