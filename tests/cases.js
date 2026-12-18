@@ -238,6 +238,20 @@
       eq(d.wear, 0.069);
       eq(d.lockDays, 7);
     });
+    t('parseCardText: charm pattern number is not the price', () => {
+      const d = C.parseCardText('in 7 days #32378 €0.06 -33% Reference price €0.09 Charm Lil\' Ava High Grade Charm');
+      eq(d.priceCents, 6);
+      eq(d.refCents, 9);
+      eq(d.spDiscount, 33);
+      const r = C.parseCardText('через 7 дней #14951 0,09 € - 31% Референтная цена 0,13 € Брелок');
+      eq(r.priceCents, 9);
+      eq(r.refCents, 13);
+    });
+    t('normalizeListing: keeps other ids for card matching', () => {
+      const L = C.normalizeListing({ saleId: 555, id: 777, itemId: 888, marketHashName: 'Charm | Lil\' Ava', salePrice: 6, url: 'charm-lil-ava/999' }, 'ws', 'listed', Date.now());
+      eq(L.saleId, '555');
+      eq(L.altIds.join(','), '777,888,999');
+    });
     t('parseCardText: hours lock and English layout', () => {
       const d = C.parseCardText('in 4 hours €1,234.50 -31% Suggested price €1,790.00 AWP Asiimov 0.152');
       eq(d.priceCents, 123450);

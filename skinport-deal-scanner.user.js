@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport Deal Scanner
 // @namespace    lovlyaskins
-// @version      1.1.1
+// @version      1.1.2
 // @description  Scans Skinport CS2 listings live, hides non-deals, alarms on deals, auto-buys only "sure" deals (dry-run by default). Profit is computed for reselling on Skinport.
 // @match        https://skinport.com/*
 // @run-at       document-start
@@ -24,7 +24,7 @@
    * 1. CONFIG
    * ===================================================================== */
 
-  const VERSION = '1.1.1';
+  const VERSION = '1.1.2';
 
   const DEFAULTS = {
     currency: 'EUR',
@@ -218,7 +218,9 @@
   // Card text -> price, Skinport discount, reference, float, lock. Text is the card's text nodes joined by spaces.
   function parseCardText(text) {
     const out = { priceCents: null, refCents: null, spDiscount: null, wear: null, lockDays: null };
-    const t = String(text || '');
+    // Charms and some items show a pattern number like "#14951" right before the price.
+    // Without this, "#14951 €0.09" reads as €14951.
+    const t = String(text || '').replace(/[#№]\s?\d+/g, ' ');
     const moneyRe = /€[ \u00a0]?\d[\d \u00a0.,]*\d|€[ \u00a0]?\d|\d[\d \u00a0.,]*[ \u00a0]?€/g;
     const monies = [];
     let m;
@@ -470,8 +472,16 @@
     const [, lv] = pick(o, FIELDS.lock);
     const [, url] = pick(o, FIELDS.url);
     const [, title] = pick(o, FIELDS.title);
+    // Other ids the card link might use instead of saleId.
+    const altIds = [];
+    for (const k of ['saleId', 'sale_id', 'id', 'itemId', 'item_id', 'assetId', 'assetid', 'productId']) {
+      if (o[k] != null && /^\d+$/.test(String(o[k])) && String(o[k]) !== String(id) && !altIds.includes(String(o[k]))) altIds.push(String(o[k]));
+    }
+    const um = typeof url === 'string' ? /\/(\d+)\/?$/.exec(url) : null;
+    if (um && um[1] !== String(id) && !altIds.includes(um[1])) altIds.push(um[1]);
     return {
       saleId: String(id),
+      altIds,
       name,
       title: typeof title === 'string' ? title : name,
       priceCents,
@@ -583,6 +593,8 @@
     alerted: new Set(store.get('alerted', [])),
     considered: new Set(),
     mismatchIds: new Set(),
+    alias: new Map(), // id found in a card link -> saleId of the network listing
+    sample: { net: null, card: null },
     deals: [],
     errors: [],
     showAll: false,
@@ -635,7 +647,11 @@
     if (isMarketPage() && now - bootAt > 10000) {
       if (st.cards === 0) w.push(['err', 'No listing cards found on the page. Card detection broke (no links to /item/).']);
       if (st.netListings === 0) w.push(['warn', 'No listing data read from the network. Using page text only: no market names, so no auto-buy and alerts use Skinport\'s own discount.']);
-      else if (st.cards > 0 && st.matched === 0) w.push(['err', 'Listing data never matches a card (sale id not in card links). Auto-buy cannot work.']);
+      else if (st.cards > 0 && st.matched === 0) {
+        const n = S.sample.net;
+        w.push(['err', 'Listing data never matches a card (sale id not in card links). Auto-buy cannot work.' +
+          (n ? ' Example card link: ' + S.sample.card + ' | network saleId ' + n.saleId + (n.alt.length ? ', other ids ' + n.alt.join('/') : '') + (n.url ? ', url ' + n.url : '') : '')]);
+      }
       if (st.cards > 0 && st.unparsed === st.cards) w.push(['err', 'Prices on cards cannot be read. Hiding is paused.']);
     }
     if (st.wsFrames > 30 && st.wsUndecoded > st.wsFrames / 2) w.push(['warn', 'Most websocket messages could not be decoded (' + st.wsUndecoded + '/' + st.wsFrames + ').']);
@@ -713,30 +729,47 @@
     } catch (e) { report('install fetch', e); }
 
     try {
-      const XP = win.XMLHttpRequest.prototype;
+      const onXhrLoad = (xhr, url) => {
+        try {
+          url = url || xhr.responseURL;
+          if (!url || !isSiteUrl(url)) return;
+          if (!/json/i.test(xhr.getResponseHeader('content-type') || '')) return;
+          const rt = xhr.responseType;
+          if (rt === '' || rt === 'text') onHttpText(url, xhr.responseText);
+          else if (rt === 'json') onHttpObj(url, xhr.response);
+        } catch (e) { report('xhr read', e); }
+      };
+      // Some page or extension code makes XMLHttpRequest.prototype.send read-only, so plain
+      // assignment throws. Try assignment, then defineProperty, then wrap the constructor.
+      const setProp = (obj, k, v) => {
+        try { obj[k] = v; if (obj[k] === v) return true; } catch (_) { /* read-only */ }
+        try { Object.defineProperty(obj, k, { value: v, writable: true, configurable: true }); return obj[k] === v; } catch (_) { return false; }
+      };
+      const NX = win.XMLHttpRequest;
+      const XP = NX.prototype;
       const open = XP.open;
       const send = XP.send;
-      XP.open = function (method, url) {
+      const okOpen = setProp(XP, 'open', function (method, url) {
         try { this.__spdsUrl = String(url); } catch (_) { /* ignore */ }
         return open.apply(this, arguments);
-      };
-      XP.send = function () {
-        try {
-          const url = this.__spdsUrl;
-          if (url && isSiteUrl(url)) {
-            this.addEventListener('load', () => {
-              try {
-                if (!/json/i.test(this.getResponseHeader('content-type') || '')) return;
-                const rt = this.responseType;
-                if (rt === '' || rt === 'text') onHttpText(url, this.responseText);
-                else if (rt === 'json') onHttpObj(url, this.response);
-              } catch (e) { report('xhr read', e); }
-            });
-          }
-        } catch (e) { report('xhr hook', e); }
+      });
+      const okSend = okOpen && setProp(XP, 'send', function () {
+        try { this.addEventListener('load', () => onXhrLoad(this, this.__spdsUrl)); } catch (e) { report('xhr hook', e); }
         return send.apply(this, arguments);
-      };
-      S.hooks.xhr = true;
+      });
+      if (okOpen && okSend) S.hooks.xhr = true;
+      else {
+        if (okOpen) setProp(XP, 'open', open);
+        // Fallback: subclass the constructor and read responseURL on load.
+        const W = class XMLHttpRequest extends NX {
+          constructor() {
+            super();
+            try { this.addEventListener('load', () => onXhrLoad(this, null)); } catch (e) { report('xhr hook', e); }
+          }
+        };
+        if (setProp(win, 'XMLHttpRequest', W)) S.hooks.xhr = 'wrapped';
+        else report('install xhr', new Error('XMLHttpRequest is locked; only fetch and websocket are read'));
+      }
     } catch (e) { report('install xhr', e); }
 
     try {
@@ -763,6 +796,20 @@
     for (const L of ls) {
       S.stats.netListings++;
       S.stats.lastNetAt = now;
+      S.sample.net = { saleId: L.saleId, alt: (L.altIds || []).slice(0, 3), url: L.url };
+      for (const a of L.altIds || []) {
+        S.alias.set(a, L.saleId);
+        const old = S.listings.get(a);
+        const card = S.cardsBySale.get(a);
+        if (old && old.source === 'dom' && card) {
+          S.listings.delete(a); S.evals.delete(a); S.cardsBySale.delete(a);
+          S.cardsBySale.set(L.saleId, card);
+          const c = CARDS.get(card);
+          if (c) c.key = L.saleId;
+          L.href = old.href;
+          L.firstSeen = old.firstSeen;
+        }
+      }
       const prev = S.listings.get(L.saleId);
       if (L.sold) {
         if (prev) prev.sold = true; else S.listings.set(L.saleId, Object.assign(L, { firstSeen: now }));
@@ -912,7 +959,9 @@
       seen.add(card);
       cards++;
       const href = a.getAttribute('href');
-      const key = saleIdFromHref(href) || 'href:' + href;
+      const raw = saleIdFromHref(href);
+      const key = raw ? S.alias.get(raw) || raw : 'href:' + href;
+      if (!S.sample.card) S.sample.card = href;
       const prev = CARDS.get(card);
       if (!prev || prev.href !== href || !card.querySelector(':scope > .spds-badge')) {
         CARDS.set(card, { href, key });
