@@ -23,6 +23,15 @@ Keep the Skinport tab open and visible, ideally in its own window. Chrome slows 
 hidden tabs. The alarm sound keeps playing in the background, but buying needs the
 page in front.
 
+**Updating:** open the install link again. Tampermonkey shows an *Update* page; your
+settings and log are kept. If it still shows the old version, wait a few minutes
+(GitHub caches the file).
+
+**Several Skinport tabs:** only one market tab is the *scanning* tab. It alarms, opens
+tabs, sends Telegram messages and buys. Other market tabs show **STANDBY**, still add
+badges and hide cards, and offer **Scan in this tab**. ACKNOWLEDGE in any tab silences
+the alarm everywhere. Item pages and other Skinport pages don't show the panel.
+
 ## How it works
 
 1. **Reading listings.** The script hooks the page's `fetch`, `XMLHttpRequest` and
@@ -39,8 +48,10 @@ page in front.
 4. **Net profit** = (reference − undercut) − Skinport seller fee − buffers − what you pay.
    All maths runs in whole cents.
 5. **Tiers.** Each card gets a badge; non-deals are hidden. See the rules below.
-6. **Alerts.** Looping alarm until you click ACKNOWLEDGE, desktop notification, flashing
-   tab title, red pulsing card, optional Telegram message.
+6. **Alerts.** SURE deals and buy stops: looping alarm until you click ACKNOWLEDGE.
+   DEAL alerts: 3 short beeps (or looping, if you turn that on). Also a desktop
+   notification, flashing tab title, red pulsing card, the item opened in a background
+   tab, and an optional Telegram message.
 7. **Buyer.** Only for SURE deals, only within your limits, and only in the mode you chose.
 
 ### Worked example (default settings)
@@ -63,7 +74,9 @@ Net profit €5.91, margin 59.1%. At default settings, a 15% margin needs a pric
   card matches the data
 
 **DEAL (alert)**: not sure, but the price is at least *Alert at discount %* under the
-resale reference, or it meets the margin rule and failed something else (e.g. low volume).
+resale reference, or it meets the margin rule and failed something else (e.g. volume
+below the auto-buy rule). The item also needs at least *Min Skinport sales in 7 days for
+an alert*, because items that almost never sell have unreliable medians.
 If listing data couldn't be read from the network, a card can still alert on Skinport's
 own shown discount (*Page-only alert at Skinport discount %*), after a 6-second wait.
 
@@ -124,6 +137,7 @@ resale reference, expected profit, margin, sale id, link, note.
 |---|---|---|
 | Min price to consider (€) | 0.50 | Cheaper listings are hidden. |
 | Alert at discount % | 28 | Alert when the price is at least this far under the resale reference. |
+| Min Skinport sales in 7 days for an alert | 3 | Cuts junk alerts on items that rarely sell. 0 = off. |
 | Page-only alert at Skinport discount % | 30 | Only used when listing data couldn't be read from the network. |
 | Blacklist | empty | Name parts separated by `\|`; matches are hidden completely. Example: `Sticker \|Graffiti`. |
 
@@ -160,13 +174,19 @@ checkout page), *Success message*.
 | Setting | Default | Meaning |
 |---|---|---|
 | Sound volume | 0.5 | 0–1. |
+| Repeat the alarm for DEAL alerts | off | Off = 3 short beeps per DEAL. SURE deals and buy stops always repeat until acknowledged. |
+| Open the item in a new tab for | sure + deals | Opens the listing in a background tab next to the scanner. `sure` = only deals it would buy. `off` = never. |
+| Max new tabs per 10 min | 5 | Stops a flood of tabs. |
 | Desktop notifications | on | Click one to jump to the card. |
 | Telegram bot token / chat id | empty | Create a bot with @BotFather, send it a message, get your chat id (e.g. from @userinfobot). Stored only in Tampermonkey storage. |
 | Telegram on deals / on buys and stops | on / on | |
 
 ## Panel
 
-- Pills: SCANNING / NO CARDS / IDLE, ARMED / NOT ARMED, DRY-RUN / REHEARSAL / LIVE / AUTO-BUY OFF, ALARM.
+- Pills: SCANNING / STANDBY / NO CARDS, ARMED / NOT ARMED / MUTED, DRY-RUN / REHEARSAL / LIVE / AUTO-BUY OFF,
+  ALARM or NEW DEAL (click it to acknowledge).
+- Buttons: ARM SOUND, ACKNOWLEDGE (all tabs), Mute/Unmute (all tabs, remembered), Show all, KILL AUTO-BUY.
+  Clicking a desktop notification also acknowledges.
 - **Health box**: red or yellow lines when something broke: no cards found, no network
   data, data that never matches a card, unreadable prices, sales data missing or stale,
   card price ≠ data price, recent errors. Green "Health: OK" when all is fine.
@@ -187,11 +207,12 @@ checkout page), *Success message*.
 
 ## Tests
 
-- `node tests/run-tests.js`: 48 unit tests (fees, reference, tiers, guards, decoding, CSV).
+- `node tests/run-tests.js`: 49 unit tests (fees, reference, tiers, guards, decoding, CSV).
 - `tests/test.html`: the same tests in a browser (open the file).
 - `node tests/e2e-fake-site.js`: runs the script on a fake Skinport-like page (needs
-  `npm i ws` and Playwright): hiding, badges, alerts, dry-run, rehearsal, live
-  success, captcha stop, non-empty cart, price API down, live mode locked until a rehearsal.
+  `npm i ws` and Playwright): hiding, badges, alerts, opened tabs, mute, dry-run,
+  rehearsal, live success, captcha stop, non-empty cart, two tabs (standby + shared
+  acknowledge), price API down, live mode locked until a rehearsal.
 
 ## Capture tool (for debugging)
 

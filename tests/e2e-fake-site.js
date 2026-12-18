@@ -20,7 +20,7 @@ const sale = (id, name, title, priceC, sugC, extra) => Object.assign({
 }, extra || {});
 const A = sale(1001, 'AK-47 | Redline (Field-Tested)', 'Redline', 1000, 2000);           // sure (live via ws text)
 const B = sale(1002, 'AWP | Asiimov (Field-Tested)', 'Asiimov', 3000, 3200);              // hide
-const C = sale(1003, 'M4A1-S | Printstream (Minimal Wear)', 'Printstream', 5000, 8000);   // alert (low volume)
+const C = sale(1003, 'M4A1-S | Printstream (Minimal Wear)', 'Printstream', 5000, 8000);   // alert (volume below auto-buy rule)
 const D = sale(1004, 'Glock-18 | Fade (Factory New)', 'Fade', 50000, 100000);             // alert, binary frame only, no card
 const E = sale(1005, 'P250 | Sand Dune (Field-Tested)', 'Sand Dune', 3, 4);               // hide (too cheap)
 const F = sale(1006, 'MP9 | Hydra (Field-Tested)', 'Hydra', 900, 950);                    // hide
@@ -32,8 +32,8 @@ const hist = (name, m7, v7, m30, m1, v1) => ({
 const HISTORY = [
   hist(A.marketHashName, 20, 30, 20, 20, 5),
   hist(B.marketHashName, 31, 40, 31, 31, 6),
-  hist(C.marketHashName, 75, 2, 75, 75, 0),
-  hist(D.marketHashName, 1000, 1, 1000, null, 0),
+  hist(C.marketHashName, 75, 4, 75, 75, 0),
+  hist(D.marketHashName, 1000, 4, 1000, null, 0),
   hist(E.marketHashName, 0.04, 100, 0.04, 0.04, 20),
   hist(F.marketHashName, 9.5, 50, 9.5, 9.5, 8),
 ];
@@ -100,6 +100,7 @@ const GM_STUBS = `
     fetch(u, { method: o.method, body: o.data }).then((r) => r.text().then((t) => o.onload && o.onload({ status: r.status, responseText: t })))
       .catch(() => o.onerror && o.onerror());
   };
+  window.GM_openInTab = (url, opts) => { const t = JSON.parse(localStorage.getItem('__tabs') || '[]'); t.push({ url, active: !!(opts && opts.active) }); localStorage.setItem('__tabs', JSON.stringify(t)); };
   window.unsafeWindow = window;
 })();`;
 
@@ -146,6 +147,7 @@ async function scenario(browser, base, name, gmSeed, extraLocal, fn) {
 }
 
 const gm = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('__gm') || '{}'));
+const tabs = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('__tabs') || '[]'));
 const notes = (page) => page.evaluate(() => JSON.parse(localStorage.getItem('__notes') || '[]'));
 const cardAttr = (page, id, attr) => page.evaluate(([id, attr]) => { const a = document.querySelector('a[href$="/' + id + '"]'); return a ? a.closest('.ItemPreview').getAttribute(attr) : 'NO CARD'; }, [id, attr]);
 const panelText = (page) => page.evaluate(() => { const h = document.getElementById('spds-host'); if (!h || !h.shadowRoot) return ''; return [...h.shadowRoot.children].filter((e) => e.tagName !== 'STYLE').map((e) => e.textContent).join(' '); });
@@ -174,6 +176,9 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     const n = await notes(page);
     check('desktop notifications for A, C and binary-only D', n.some((x) => x.startsWith('SURE deal €10.00')) && n.some((x) => x.includes('Printstream')) && n.some((x) => x.includes('Glock-18 | Fade')), n);
     check('no page-only alert when network data exists', !n.some((x) => /page only/.test(x)), n);
+    const tb = await tabs(page);
+    check('opened background tabs for A, C, D (sure + deals)', tb.length === 3 && tb.every((x) => !x.active) &&
+      tb.some((x) => /\/item\/ak-47-redline-field-tested-?\/1001$/.test(x.url)) && tb.some((x) => /\/1003$/.test(x.url)) && tb.some((x) => /\/1004$/.test(x.url)), tb);
     if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
     const panel = await panelText(page);
     check('panel shows DRY-RUN, ARMED, ALARM', /DRY-RUN/.test(panel) && /ARMED/.test(panel) && /ALARM/.test(panel), panel.slice(0, 200));
@@ -183,7 +188,11 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     check('title flashes', titles.some((x) => /!!!/.test(x)), titles);
     await page.locator('#spds-host >> text=ACKNOWLEDGE').click();
     await page.waitForTimeout(400);
-    check('acknowledge stops alarm', !/ALARM/.test(await panelText(page)));
+    check('acknowledge stops alarm', !/ALARM|NEW DEAL/.test(await panelText(page)));
+    await page.locator('#spds-host').getByRole('button', { name: 'Mute', exact: true }).click();
+    await page.waitForTimeout(400);
+    check('mute shows MUTED and persists', /MUTED/.test(await panelText(page)) && (await gm(page))['ui.muted'] === true);
+    await page.locator('#spds-host').getByRole('button', { name: 'Unmute', exact: true }).click();
     await page.locator('#spds-host >> text=Show all: off').click();
     await page.waitForTimeout(500);
     check('show all reveals hidden cards (dimmed)', (await cardAttr(page, 1002, 'data-spds-hide')) === null && (await cardAttr(page, 1002, 'data-spds-dim')) === '1');
@@ -235,6 +244,28 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
       check('stopped: cart is not empty', /cart is not empty/.test(g.log.find((x) => x.result === 'stopped').note), g.log);
       check('stayed on market page', /\/ru\/market/.test(page.url()));
     });
+
+  await scenario(browser, base, 'two market tabs: one scans, the other is standby; acknowledge works across tabs', { cfg: {} }, null, async (page) => {
+    await page.waitForFunction(() => document.querySelector('a[href$="/1001"]'), null, { timeout: 8000 });
+    await page.waitForTimeout(2000);
+    const page2 = await page.context().newPage();
+    await page2.goto(base + '/ru/market');
+    await page2.waitForFunction(() => document.querySelector('a[href$="/1001"]'), null, { timeout: 8000 });
+    await page2.waitForTimeout(3000);
+    check('first tab SCANNING', /SCANNING/.test(await panelText(page)));
+    check('second tab STANDBY', /STANDBY/.test(await panelText(page2)), (await panelText(page2)).slice(0, 120));
+    const n = await notes(page);
+    check('no duplicate notifications from the second tab', n.filter((x) => x.startsWith('SURE deal')).length === 1, n);
+    check('second tab still badges and hides', (await cardAttr(page2, 1002, 'data-spds-hide')) === '1' && /^SURE/.test(await badge(page2, 1001) || ''));
+    check('first tab alarm on', /ALARM/.test(await panelText(page)));
+    await page2.locator('#spds-host >> text=ACKNOWLEDGE').click();
+    await page.waitForTimeout(1600);
+    check('ACKNOWLEDGE in tab 2 silences tab 1', !/ALARM|NEW DEAL/.test(await panelText(page)), (await panelText(page)).slice(0, 120));
+    await page2.locator('#spds-host >> text=Scan in this tab').click();
+    await page.waitForTimeout(2500);
+    check('Scan in this tab moves scanning to tab 2', /SCANNING/.test(await panelText(page2)) && /STANDBY/.test(await panelText(page)));
+    await page2.close();
+  });
 
   await scenario(browser, base, 'price API down: nothing hidden, clear error, no buying', { cfg: {} }, { 'fake.apiDown': '1' }, async (page) => {
     await page.waitForFunction(() => document.querySelector('a[href$="/1001"]'), null, { timeout: 8000 });

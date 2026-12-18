@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport Deal Scanner
 // @namespace    lovlyaskins
-// @version      1.0.0
+// @version      1.1.0
 // @description  Scans Skinport CS2 listings live, hides non-deals, alarms on deals, auto-buys only "sure" deals (dry-run by default). Profit is computed for reselling on Skinport.
 // @match        https://skinport.com/*
 // @run-at       document-start
@@ -12,6 +12,7 @@
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_notification
+// @grant        GM_openInTab
 // @connect      api.skinport.com
 // @connect      api.telegram.org
 // ==/UserScript==
@@ -23,7 +24,7 @@
    * 1. CONFIG
    * ===================================================================== */
 
-  const VERSION = '1.0.0';
+  const VERSION = '1.1.0';
 
   const DEFAULTS = {
     currency: 'EUR',
@@ -42,6 +43,7 @@
     // what to show
     minPriceToShow: 0.5,
     alertDiscountPct: 28,
+    alertMinVolume7d: 3,
     fallbackAlertSpDiscountPct: 30,
     blacklist: '',
     // auto-buy ("sure") rules
@@ -70,6 +72,9 @@
     txtSuccess: 'спасибо|успешно|заказ оформлен|покупка завершена|thank you|successful|order placed',
     // alerts
     soundVolume: 0.5,
+    loopDealAlarm: false,
+    openTabOn: 'sure + deals', // off | sure | sure + deals
+    maxTabsPer10Min: 5,
     notifyDesktop: true,
     telegramToken: '',
     telegramChatId: '',
@@ -95,6 +100,7 @@
     ['What to show', [
       ['minPriceToShow', 'Min price to consider (€)', 'num', 'Anything cheaper is hidden.'],
       ['alertDiscountPct', 'Alert at discount % vs resale reference', 'num', '28 = alert when the price is 28% or more under the reference.'],
+      ['alertMinVolume7d', 'Min Skinport sales in 7 days for an alert', 'num', 'Items that rarely sell have unreliable medians and cause junk alerts.'],
       ['fallbackAlertSpDiscountPct', 'Page-only alert at Skinport discount %', 'num', 'Used only when listing data could not be read and the card shows just Skinport\'s own discount.'],
       ['blacklist', 'Blacklist (hide completely)', 'text', 'Parts of item names, separated by |. Example: Sticker |Graffiti'],
     ]],
@@ -127,6 +133,9 @@
     ]],
     ['Alerts', [
       ['soundVolume', 'Sound volume (0-1)', 'num', ''],
+      ['loopDealAlarm', 'Repeat the alarm for DEAL alerts', 'bool', 'Off = 3 short beeps per DEAL. SURE deals and buy stops always repeat until you acknowledge.'],
+      ['openTabOn', 'Open the item in a new tab for', 'select', 'Opens the listing in a background tab so you can look at it.', ['off', 'sure', 'sure + deals']],
+      ['maxTabsPer10Min', 'Max new tabs per 10 min', 'num', 'Stops a flood of tabs.'],
       ['notifyDesktop', 'Desktop notifications', 'bool', ''],
       ['telegramToken', 'Telegram bot token', 'secret', 'From @BotFather. Stored only in Tampermonkey storage.'],
       ['telegramChatId', 'Telegram chat id', 'text', ''],
@@ -155,6 +164,7 @@
       out[k] = v;
     }
     if (!['dry', 'rehearsal', 'live'].includes(out.buyMode)) out.buyMode = 'dry';
+    if (!['off', 'sure', 'sure + deals'].includes(out.openTabOn)) out.openTabOn = DEFAULTS.openTabOn;
     return out;
   }
 
@@ -305,7 +315,9 @@
     if (L.currency && L.currency !== cfg.currency) fails.push('currency ' + L.currency + ' is not ' + cfg.currency);
     if (!fails.length) { r.tier = 'sure'; r.reasons.push('passes every auto-buy rule'); return r; }
     r.reasons = fails;
-    if (m.discountPct <= -cfg.alertDiscountPct || (m.marginPct >= cfg.autobuyMinMarginPct && m.profitC > 0)) r.tier = 'alert';
+    const dealLike = m.discountPct <= -cfg.alertDiscountPct || (m.marginPct >= cfg.autobuyMinMarginPct && m.profitC > 0);
+    if (dealLike && m.vol7 >= cfg.alertMinVolume7d) r.tier = 'alert';
+    else if (dealLike) r.reasons.unshift('too few sales for an alert (' + m.vol7 + ' in 7d)');
     return r;
   }
 
@@ -588,6 +600,29 @@
     if (S.errors.length > 40) S.errors.shift();
     try { console.warn('[Skinport scanner]', where, err); } catch (_) { /* ignore */ }
   }
+
+  // One Skinport tab does the alerting and buying (the "scanning" tab); others only show badges.
+  const INSTANCE = Math.random().toString(36).slice(2, 10);
+  const TAB_ID = (() => {
+    try {
+      let id = sessionStorage.getItem('spds.tab');
+      if (!id) { id = INSTANCE; sessionStorage.setItem('spds.tab', id); }
+      return id;
+    } catch (_) { return INSTANCE; }
+  })();
+  function leaderRec() { const r = store.get('leader', null); return r && typeof r === 'object' ? r : null; }
+  function isLeader() { const r = leaderRec(); return !!r && r.inst === INSTANCE; }
+  function claimLeader() {
+    store.set('leader', { inst: INSTANCE, tab: TAB_ID, t: Date.now() });
+    S.alerted = new Set(store.get('alerted', []));
+    reevaluateAll();
+  }
+  function leaderTick() {
+    const r = leaderRec();
+    if (r && r.inst === INSTANCE) { store.set('leader', { inst: INSTANCE, tab: TAB_ID, t: Date.now() }); return; }
+    if (isMarketPage() && (!r || Date.now() - r.t > 6000)) claimLeader();
+  }
+  window.addEventListener('pagehide', () => { if (isLeader()) store.set('leader', null); });
 
   const isMarketPage = () => /\/market/.test(location.pathname);
   const isCartPage = () => /\/(cart|checkout)\b/.test(location.pathname);
@@ -1021,13 +1056,14 @@
    * 8. ALERTS: sound, desktop notification, title flash, highlight, Telegram
    * ===================================================================== */
 
-  const A = { ctx: null, armed: false, active: false, kind: null, nodes: [], next: 0, pump: null, titleTimer: null, baseTitle: null };
+  const A = { ctx: null, armed: false, active: false, kind: null, nodes: [], next: 0, chimeNext: 0, pump: null, titleTimer: null, baseTitle: null, flashKind: null, since: 0 };
   const PATTERNS = {
     alert: [[880, 0.15], [0, 0.08], [1320, 0.15], [0, 0.4]],
     sure: [[1320, 0.1], [0, 0.05], [1760, 0.1], [0, 0.05], [1320, 0.1], [0, 0.3]],
     stop: [[440, 0.45], [330, 0.45], [0, 0.25]],
   };
   const PRIO = { alert: 1, sure: 2, stop: 3 };
+  const isMuted = () => !!store.get('ui.muted', false);
 
   function arm() {
     try {
@@ -1035,7 +1071,7 @@
       if (!A.ctx) A.ctx = new AC();
       A.ctx.resume();
       A.armed = true;
-      tone(A.ctx.currentTime + 0.05, 660, 0.12);
+      if (!isMuted()) tone(A.ctx.currentTime + 0.05, 660, 0.12);
       if (A.active) { A.next = 0; pump(); }
     } catch (e) { report('arm', e); }
     requestRender();
@@ -1056,44 +1092,69 @@
     A.nodes.push(o);
     o.onended = () => { const i = A.nodes.indexOf(o); if (i >= 0) A.nodes.splice(i, 1); };
   }
-  // Schedules beeps 15 s ahead on the audio clock, so background-tab timer throttling doesn't stop the alarm.
+  // Looping alarm: beeps are scheduled 15 s ahead on the audio clock, so background-tab timer throttling doesn't stop it.
   function pump() {
     if (!A.active || !A.armed || !A.ctx) return;
+    if (isMuted()) { if (A.nodes.length) stopSound(); return; }
     if (A.next < A.ctx.currentTime) A.next = A.ctx.currentTime + 0.05;
     const pat = PATTERNS[A.kind] || PATTERNS.alert;
     while (A.next < A.ctx.currentTime + 15) for (const [f, d] of pat) { if (f) tone(A.next, f, d); A.next += d; }
   }
-  function stopSound() { for (const o of A.nodes.splice(0)) { try { o.stop(0); } catch (_) { /* ignore */ } } A.next = 0; }
-  function startAlarm(kind) {
+  // Short, non-repeating sound (DEAL alerts by default).
+  function chime(kind) {
+    if (!A.armed || !A.ctx || isMuted()) return;
+    let t = Math.max(A.ctx.currentTime + 0.05, A.chimeNext);
+    if (t > A.ctx.currentTime + 6) return; // don't pile up a backlog of beeps
+    for (let i = 0; i < 3; i++) for (const [f, d] of PATTERNS[kind]) { if (f) tone(t, f, d); t += d; }
+    A.chimeNext = t;
+  }
+  function stopSound() { for (const o of A.nodes.splice(0)) { try { o.stop(0); } catch (_) { /* ignore */ } } A.next = 0; A.chimeNext = 0; }
+
+  // kind: alert (DEAL) | sure | stop
+  function alarm(kind) {
+    if (!A.since) A.since = Date.now();
+    startTitleFlash(kind);
+    if (kind === 'alert' && !S.cfg.loopDealAlarm) { chime('alert'); requestRender(); return; }
     if (!A.active || PRIO[kind] > PRIO[A.kind]) { stopSound(); A.kind = kind; }
     A.active = true;
     pump();
     if (!A.pump) A.pump = setInterval(pump, 1000);
-    startTitleFlash();
     requestRender();
   }
-  function ack() {
+  function ackLocal() {
     A.active = false;
     A.kind = null;
+    A.since = 0;
     stopSound();
     clearInterval(A.pump);
     A.pump = null;
     stopTitleFlash();
     requestRender();
   }
-  function startTitleFlash() {
+  // Acknowledge in every Skinport tab (other tabs pick it up within a second).
+  function ack() { store.set('alarm.ackAt', Date.now()); ackLocal(); }
+  function toggleMute() {
+    const m = !isMuted();
+    store.set('ui.muted', m);
+    if (m) stopSound(); else if (A.active) { A.next = 0; pump(); }
+    requestRender();
+  }
+  function startTitleFlash(kind) {
+    if (!A.flashKind || PRIO[kind] > PRIO[A.flashKind]) A.flashKind = kind;
     if (A.titleTimer) return;
     A.baseTitle = document.title;
     let on = false;
     A.titleTimer = setInterval(() => {
       on = !on;
-      document.title = on ? (A.kind === 'stop' ? '!!! BUY STOPPED !!!' : A.kind === 'sure' ? '!!! SURE DEAL !!!' : '!!! DEAL !!!') : A.baseTitle;
+      document.title = on ? (A.flashKind === 'stop' ? '!!! BUY STOPPED !!!' : A.flashKind === 'sure' ? '!!! SURE DEAL !!!' : '!!! DEAL !!!') : A.baseTitle;
     }, 800);
   }
   function stopTitleFlash() {
     clearInterval(A.titleTimer);
     A.titleTimer = null;
+    A.flashKind = null;
     if (A.baseTitle != null) document.title = A.baseTitle;
+    A.baseTitle = null;
   }
 
   function highlight(saleId) {
@@ -1107,13 +1168,28 @@
       GM_notification({
         title, text: text || ' ', timeout: 30000,
         onclick: () => {
+          ack();
           try { window.focus(); } catch (_) { /* ignore */ }
           const c = saleId && S.cardsBySale.get(saleId);
           if (c && c.isConnected) c.scrollIntoView({ block: 'center' });
-          else if (url) window.open(url, '_blank');
+          else if (url) openTab(url, true);
         },
       });
     } catch (e) { report('notification', e); }
+  }
+
+  function openTab(url, active) {
+    try { GM_openInTab(url, { active: !!active, insert: true, setParent: true }); } catch (e) { report('open tab', e); }
+  }
+  function maybeOpenTab(d) {
+    const mode = S.cfg.openTabOn;
+    if (mode === 'off' || !d.url || (mode === 'sure' && d.tier !== 'sure')) return;
+    const now = Date.now();
+    const opened = store.get('tabs.opened', []).filter((t) => now - t < 600e3);
+    if (opened.length >= S.cfg.maxTabsPer10Min) return;
+    opened.push(now);
+    store.set('tabs.opened', opened);
+    openTab(d.url, false);
   }
 
   const TG = { q: [], busy: false };
@@ -1143,6 +1219,8 @@
 
   function maybeAlert(L, ev) {
     if (ev.tier !== 'alert' && ev.tier !== 'sure') return;
+    // Only the scanning tab alerts; other Skinport tabs just show badges.
+    if (!isLeader()) { highlight(L.saleId); return; }
     // Page-only data: give the network data a few seconds to arrive before alerting on Skinport's own discount.
     if (L.source === 'dom' && Date.now() - (L.firstSeen || 0) < 6000) {
       if (!L.recheck) L.recheck = setTimeout(() => { L.recheck = null; onListingChanged(L.saleId); }, 6500);
@@ -1162,10 +1240,11 @@
     S.deals.unshift(d);
     if (S.deals.length > 40) S.deals.pop();
     if (ev.tier === 'sure') S.stats.sure++; else S.stats.deals++;
-    startAlarm(ev.tier === 'sure' ? 'sure' : 'alert');
+    alarm(ev.tier === 'sure' ? 'sure' : 'alert');
     highlight(L.saleId);
     const head = (ev.tier === 'sure' ? 'SURE deal ' : 'Deal ') + eur(d.priceC) + (m ? ' -> +' + eur(m.profitC) + ' (' + pct(m.marginPct) + ')' : '');
     notify(head, d.name, d.url, d.saleId);
+    maybeOpenTab(d);
     if (S.cfg.telegramOnAlert) {
       telegram(head + '\n' + d.name + (m ? '\nResale ref ' + eur(m.refC) + ' (' + m.basis + '), 7d sales ' + m.vol7 : '') + (d.url ? '\n' + d.url : ''));
     }
@@ -1225,7 +1304,7 @@
 
   const buyQueue = [];
   function scheduleConsider(saleId) {
-    if (S.considered.has(saleId)) return;
+    if (!isLeader() || S.considered.has(saleId)) return;
     S.considered.add(saleId);
     // short delay so the card has time to render after the network event
     setTimeout(() => { buyQueue.push(saleId); drainBuyQueue(); }, 1200);
@@ -1239,7 +1318,7 @@
 
   function consider(saleId) {
     const L = S.listings.get(saleId);
-    if (!L) return;
+    if (!L || !isLeader()) return;
     const ev = evaluate(L, P, S.cfg);
     if (ev.tier !== 'sure') return;
     const cfg = S.cfg;
@@ -1315,7 +1394,7 @@
   async function runBuy(L, ev, mode) {
     B.busy = true;
     const rec = addLog(L, ev, mode, 'started', '');
-    const st = { saleId: L.saleId, name: L.name, priceC: L.priceCents, mode, t: Date.now(), logId: rec.id, refC: ev.m.refC, profitC: ev.m.profitC };
+    const st = { saleId: L.saleId, name: L.name, priceC: L.priceCents, mode, t: Date.now(), logId: rec.id, refC: ev.m.refC, profitC: ev.m.profitC, tab: TAB_ID };
     try {
       stopIfKilled();
       stopIfBlocked();
@@ -1347,7 +1426,7 @@
   // Runs on the cart/checkout page. Also called after a full page load if a buy was in progress.
   async function continueBuy() {
     const st = loadBuyState();
-    if (!st || B.continuing) return;
+    if (!st || st.tab !== TAB_ID || B.continuing) return;
     B.continuing = true;
     B.busy = true;
     try {
@@ -1410,7 +1489,7 @@
     if (e instanceof Done) {
       const bought = msg === 'bought';
       updateLog(st.logId, { result: bought ? 'bought' : 'rehearsal-ok', note: msg });
-      startAlarm(bought ? 'sure' : 'alert');
+      alarm(bought ? 'sure' : 'alert');
       const head = bought ? 'BOUGHT ' + eur(st.priceC) + ' (exp. +' + eur(st.profitC) + ')' : 'Rehearsal done';
       notify(head, name + (bought ? '' : '\n' + msg));
       if (S.cfg.telegramOnBuy) telegram(head + '\n' + name + '\n' + msg);
@@ -1418,7 +1497,7 @@
       updateLog(st.logId, { result: 'stopped', note: 'kill switch' });
     } else {
       updateLog(st.logId, { result: 'stopped', note: msg });
-      startAlarm('stop');
+      alarm('stop');
       notify('BUY STOPPED: needs you', name + '\n' + msg);
       if (S.cfg.telegramOnBuy) telegram('BUY STOPPED: ' + name + '\n' + msg);
       if (!(e instanceof Stop)) report('buyer', e);
@@ -1505,6 +1584,9 @@ a{color:#58a6ff;text-decoration:none}
     E.pricing = h('div', { class: 'cnt' });
     E.armBtn = h('button', { class: 'arm', on: { click: arm } }, 'ARM SOUND');
     E.ackBtn = h('button', { class: 'ackb', on: { click: ack } }, 'ACKNOWLEDGE');
+    E.muteBtn = h('button', { on: { click: toggleMute } }, 'Mute');
+    E.standby = h('div', { class: 'hl warn' }, 'Another Skinport tab is the scanning tab. This tab only shows badges: no alarms, no buying. ',
+      h('button', { on: { click: () => { claimLeader(); requestRender(); } } }, 'Scan in this tab'));
     E.showBtn = h('button', { on: { click: () => { S.showAll = !S.showAll; reevaluateAll(); } } }, 'Show all: off');
     E.killBtn = h('button', { class: 'kill', title: 'Hotkey: ' + S.cfg.killHotkey, on: { click: kill } }, 'KILL AUTO-BUY');
     E.tabs = {};
@@ -1524,7 +1606,8 @@ a{color:#58a6ff;text-decoration:none}
       h('button', { on: { click: () => { if (confirm('Reset all settings to defaults? (Telegram token is kept)')) { const keep = { telegramToken: S.cfg.telegramToken, telegramChatId: S.cfg.telegramChatId }; S.cfg = sanitizeCfg(Object.assign({}, DEFAULTS, keep)); store.set('cfg', S.cfg); renderSettings(); reevaluateAll(); } } } }, 'Defaults')));
     E.body = h('div', { class: 'bd' },
       E.health, E.pricing, E.counters,
-      h('div', { class: 'btns' }, E.armBtn, E.ackBtn, E.showBtn, E.killBtn),
+      E.standby,
+      h('div', { class: 'btns' }, E.armBtn, E.ackBtn, E.muteBtn, E.showBtn, E.killBtn),
       h('div', { class: 'tabs' }, tabBtn('deals', 'Deals'), tabBtn('log', 'Purchase log'), tabBtn('settings', 'Settings')),
       E.dealsBox, E.logBox, E.setBox);
     E.collapse = h('button', { on: { click: () => { UI.collapsed = !UI.collapsed; store.set('ui.collapsed', UI.collapsed); requestRender(); } } }, '–');
@@ -1557,15 +1640,22 @@ a{color:#58a6ff;text-decoration:none}
     const cfg = S.cfg;
     const health = computeHealth();
     const scanning = isMarketPage() && S.stats.cards > 0;
+    const leader = isLeader();
+    const muted = isMuted();
+    const alarmPill = A.active || A.since
+      ? h('span', { class: 'pill ' + (A.active ? 'live' : 'warn'), style: 'cursor:pointer', title: 'Click to acknowledge', on: { click: ack } }, (A.active ? 'ALARM' : 'NEW DEAL') + ' x')
+      : '';
     E.status.replaceChildren(
-      pill(scanning ? 'SCANNING' : isMarketPage() ? 'NO CARDS' : 'IDLE', scanning ? 'ok' : 'warn'), ' ',
-      pill(A.armed ? 'ARMED' : 'NOT ARMED', A.armed ? 'ok' : 'err'), ' ',
+      !leader ? pill('STANDBY', 'warn') : pill(scanning ? 'SCANNING' : isMarketPage() ? 'NO CARDS' : 'IDLE', scanning ? 'ok' : 'warn'), ' ',
+      pill(muted ? 'MUTED' : A.armed ? 'ARMED' : 'NOT ARMED', muted ? 'warn' : A.armed ? 'ok' : 'err'), ' ',
       !cfg.autobuyEnabled ? pill('AUTO-BUY OFF', 'warn') : cfg.buyMode === 'live' ? pill('LIVE', 'live') : cfg.buyMode === 'rehearsal' ? pill('REHEARSAL', 'info') : pill('DRY-RUN', 'info'),
-      A.active ? ' ' : '', A.active ? pill('ALARM', 'live') : '');
+      alarmPill ? ' ' : '', alarmPill);
+    E.standby.style.display = leader || !isMarketPage() ? 'none' : '';
+    E.muteBtn.textContent = muted ? 'Unmute' : 'Mute';
     E.body.style.display = UI.collapsed ? 'none' : '';
     E.collapse.textContent = UI.collapsed ? '+' : '–';
     E.health.replaceChildren(...(health.length ? health.map(([lvl, msg]) => h('div', { class: 'hl ' + lvl }, msg)) : [h('div', { class: 'cnt' }, 'Health: OK')]));
-    if (!A.armed) E.health.appendChild(h('div', { class: 'hl warn' }, 'Click ARM SOUND once so alarms can play (browsers block sound until you click).'));
+    if (!A.armed && leader && !muted) E.health.appendChild(h('div', { class: 'hl warn' }, 'Click ARM SOUND once so alarms can play (browsers block sound until you click).'));
     const age = pricingAgeMin();
     E.pricing.textContent = P.hist
       ? 'Sales data: ' + Object.keys(P.hist).length + ' items, ' + Math.round(age) + ' min old' + (P.items ? '' : ' (lowest listings not loaded)') + (P.err ? ' | last error: ' + P.err : '')
@@ -1705,14 +1795,19 @@ a{color:#58a6ff;text-decoration:none}
       scheduleScan();
       if (loadBuyState()) continueBuy();
     }
-    mountPanel();
+    leaderTick();
+    const ackAt = store.get('alarm.ackAt', 0);
+    if (A.since && ackAt > A.since) ackLocal();
+    if (isMarketPage() || isCartPage() || loadBuyState()) mountPanel();
+    else if (UI.host && UI.host.isConnected) UI.host.remove();
     if (!document.getElementById('spds-css')) injectCss();
     requestRender();
   }
 
   function boot() {
     injectCss();
-    mountPanel();
+    leaderTick();
+    if (isMarketPage() || isCartPage() || loadBuyState()) mountPanel();
     startObserver();
     scanCards();
     refreshPricing();

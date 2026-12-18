@@ -115,10 +115,16 @@
       eq(r.tier, 'sure', r.reasons.join('; '));
       eq(r.m.refC, 2000);
     });
-    t('evaluate: big discount but low volume -> alert', () => {
-      const r = C.evaluate(listing(), data(hist(2000, 2, 2000)), cfg);
+    t('evaluate: big discount but below auto-buy volume -> alert', () => {
+      const r = C.evaluate(listing(), data(hist(2000, 5, 2000)), cfg);
       eq(r.tier, 'alert');
       ok(r.reasons.some((x) => /7d sales/.test(x)));
+    });
+    t('evaluate: big discount but almost no sales -> hidden (junk filter)', () => {
+      const r = C.evaluate(listing(), data(hist(2000, 2, 2000)), cfg);
+      eq(r.tier, 'hide');
+      ok(/too few sales for an alert/.test(r.reasons[0]), r.reasons[0]);
+      eq(C.evaluate(listing(), data(hist(2000, 2, 2000)), C.sanitizeCfg({ alertMinVolume7d: 0 })).tier, 'alert');
     });
     t('evaluate: small discount -> hide', () => {
       eq(C.evaluate(listing({ priceCents: 1900 }), data(hist(2000, 20, 2000)), cfg).tier, 'hide');
@@ -321,6 +327,8 @@
       eq(c.autobuyMinMarginPct, 15);
       eq(c.sellerFeePct, 6);
       eq(C.sanitizeCfg({}).buyMode, 'dry', 'dry-run is the default');
+      eq(C.sanitizeCfg({ openTabOn: 'everything' }).openTabOn, 'sure + deals');
+      eq(C.sanitizeCfg({}).loopDealAlarm, false);
     });
 
     return results;
