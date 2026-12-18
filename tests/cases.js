@@ -126,6 +126,23 @@
       ok(/too few sales for an alert/.test(r.reasons[0]), r.reasons[0]);
       eq(C.evaluate(listing(), data(hist(2000, 2, 2000)), C.sanitizeCfg({ alertMinVolume7d: 0 })).tier, 'alert');
     });
+    t('evaluate: good margin but discount under 28% -> hide, not sure', () => {
+      const r = C.evaluate(listing({ priceCents: 1450 }), data(hist(2000, 20, 2000)), cfg);
+      eq(r.tier, 'hide');
+      ok(r.m.marginPct > 15 && r.m.discountPct > -28, r.m);
+      eq(C.evaluate(listing({ priceCents: 1440 }), data(hist(2000, 20, 2000)), cfg).tier, 'sure');
+    });
+    t('evaluate: under minimum order -> never sure', () => {
+      const r = C.evaluate(listing({ priceCents: 400 }), data(hist(800, 20, 800)), C.sanitizeCfg({ autobuyMinPrice: 0, minPriceToShow: 0 }));
+      ok(r.tier !== 'sure' && r.reasons.some((x) => /minimum order/.test(x)), r);
+    });
+    t('migrateCfg: old saved settings get the new minimums', () => {
+      const m = C.sanitizeCfg(C.migrateCfg({ alertDiscountPct: 20, fallbackAlertSpDiscountPct: 30, autobuyMinPrice: 1, minPriceToShow: 0.5, dailyBudget: 9 }));
+      eq(m.alertDiscountPct, 28); eq(m.fallbackAlertSpDiscountPct, 28); eq(m.autobuyMinPrice, 5); eq(m.minPriceToShow, 5); eq(m.dailyBudget, 9); eq(m.cfgVersion, 2);
+      const keep = C.sanitizeCfg(C.migrateCfg({ alertDiscountPct: 35, autobuyMinPrice: 8 }));
+      eq(keep.alertDiscountPct, 35); eq(keep.autobuyMinPrice, 8);
+      eq(C.migrateCfg({ cfgVersion: 2, minPriceToShow: 1 }).minPriceToShow, 1);
+    });
     t('evaluate: small discount -> hide', () => {
       eq(C.evaluate(listing({ priceCents: 1900 }), data(hist(2000, 20, 2000)), cfg).tier, 'hide');
     });
@@ -188,9 +205,13 @@
     });
     t('guards: hard max per item', () => ok(/max per item/.test(C.checkGuards(listing({ priceCents: 20000 }), sure, cfg, [], NOW, ctx))));
     t('guards: daily budget', () => {
-      const a = [{ t: NOW - 1000, name: 'x', priceC: 9500 }];
-      ok(/budget/.test(C.checkGuards(listing({ priceCents: 600 }), sure, cfg, a, NOW, ctx)));
-      eq(C.checkGuards(listing({ priceCents: 400 }), sure, cfg, a, NOW, ctx), null);
+      const a = [{ t: NOW - 1000, name: 'x', priceC: 9000 }];
+      ok(/budget/.test(C.checkGuards(listing({ priceCents: 1100 }), sure, cfg, a, NOW, ctx)));
+      eq(C.checkGuards(listing({ priceCents: 900 }), sure, cfg, a, NOW, ctx), null);
+    });
+    t('guards: under Skinport minimum order is never bought', () => {
+      ok(/minimum order/.test(C.checkGuards(listing({ priceCents: 499 }), sure, cfg, [], NOW, ctx)));
+      eq(C.checkGuards(listing({ priceCents: 500 }), sure, cfg, [], NOW, ctx), null);
     });
     t('guards: yesterday does not count toward today', () => {
       const a = [{ t: NOW - 26 * 3600e3, name: 'x', priceC: 9900 }];

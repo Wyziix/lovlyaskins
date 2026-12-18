@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport Deal Scanner
 // @namespace    lovlyaskins
-// @version      1.1.5
+// @version      1.1.6
 // @description  Scans Skinport CS2 listings live, hides non-deals, alarms on deals, auto-buys only "sure" deals (dry-run by default). Profit is computed for reselling on Skinport.
 // @match        https://skinport.com/*
 // @run-at       document-start
@@ -24,9 +24,10 @@
    * 1. CONFIG
    * ===================================================================== */
 
-  const VERSION = '1.1.5';
+  const VERSION = '1.1.6';
 
   const DEFAULTS = {
+    cfgVersion: 2,
     currency: 'EUR',
     // resale math (you resell on Skinport)
     sellerFeePct: 8,
@@ -41,16 +42,16 @@
     useLowestListing: true,
     useSuggested: false,
     // what to show
-    minPriceToShow: 0.5,
-    alertDiscountPct: 28,
+    minPriceToShow: 5,
+    alertDiscountPct: 28, // hard minimum for alerts AND auto-buy
     alertMinVolume7d: 3,
-    fallbackAlertSpDiscountPct: 30,
+    fallbackAlertSpDiscountPct: 28,
     blacklist: '',
     // auto-buy ("sure") rules
     autobuyMinMarginPct: 15,
     autobuyMinProfit: 0.5,
     minVolume7d: 7,
-    autobuyMinPrice: 1,
+    autobuyMinPrice: 5,
     autobuyMaxPrice: 150,
     maxTrendDropPct: 5,
     maxLockDays: 8,
@@ -58,6 +59,7 @@
     // buyer + limits
     autobuyEnabled: true,
     buyMode: 'dry', // dry | rehearsal | live
+    minOrder: 5, // Skinport refuses checkouts under this total
     maxPricePerItem: 150,
     dailyBudget: 100,
     maxBuysPerHour: 3,
@@ -98,8 +100,8 @@
       ['useSuggested', 'Reference: Skinport suggested price', 'bool', 'Skinport\'s own "reference price". Off by default.'],
     ]],
     ['What to show', [
-      ['minPriceToShow', 'Min price to consider (€)', 'num', 'Anything cheaper is hidden.'],
-      ['alertDiscountPct', 'Alert at discount % vs resale reference', 'num', '28 = alert when the price is 28% or more under the reference.'],
+      ['minPriceToShow', 'Min price to consider (€)', 'num', 'Anything cheaper is hidden. 5 = Skinport\'s minimum order, so one item can be bought alone.'],
+      ['alertDiscountPct', 'Min discount % vs resale reference (alerts and auto-buy)', 'num', '28 = nothing alerts or gets bought unless it is 28% or more under the reference.'],
       ['alertMinVolume7d', 'Min Skinport sales in 7 days for an alert', 'num', 'Items that rarely sell have unreliable medians and cause junk alerts.'],
       ['fallbackAlertSpDiscountPct', 'Page-only alert at Skinport discount %', 'num', 'Used only when listing data could not be read and the card shows just Skinport\'s own discount.'],
       ['blacklist', 'Blacklist (hide completely)', 'text', 'Parts of item names, separated by |. Example: Sticker |Graffiti'],
@@ -117,6 +119,7 @@
     ['Buyer and limits', [
       ['autobuyEnabled', 'Auto-buy enabled', 'bool', 'Off = no buying and no dry-run log. The kill switch turns this off.'],
       ['buyMode', 'Mode', 'select', 'dry: only logs. rehearsal: adds to cart, opens cart, stops before paying. live: buys.', ['dry', 'rehearsal', 'live']],
+      ['minOrder', 'Skinport minimum order (€)', 'num', 'Skinport refuses a checkout under this total. Items cheaper than this are never bought.'],
       ['maxPricePerItem', 'Hard max price per item (€)', 'num', 'Never buys above this, whatever the rules say.'],
       ['dailyBudget', 'Daily budget (€)', 'num', 'Total per calendar day.'],
       ['maxBuysPerHour', 'Max buys per hour', 'num', ''],
@@ -152,6 +155,19 @@
   const toCents = (x) => Math.round(Number(x) * 100);
   const eur = (c) => (c == null || !isFinite(c) ? '–' : (c < 0 ? '-€' : '€') + (Math.abs(c) / 100).toFixed(2));
   const pct = (x) => (x == null || !isFinite(x) ? '–' : x.toFixed(1) + '%');
+
+  // Saved settings from older versions: raise the minimums that changed in cfgVersion 2.
+  function migrateCfg(raw) {
+    if (!raw || typeof raw !== 'object' || Number(raw.cfgVersion) >= 2) return raw;
+    const o = Object.assign({}, raw, { cfgVersion: 2 });
+    const atLeast = (k, v) => { if (o[k] != null && Number(o[k]) < v) o[k] = v; };
+    atLeast('alertDiscountPct', 28);
+    atLeast('fallbackAlertSpDiscountPct', 28);
+    if (Number(o.fallbackAlertSpDiscountPct) === 30) o.fallbackAlertSpDiscountPct = 28;
+    atLeast('autobuyMinPrice', 5);
+    atLeast('minPriceToShow', 5);
+    return o;
+  }
 
   function sanitizeCfg(raw) {
     const out = {};
@@ -304,6 +320,8 @@
     if (m.marginPct < cfg.autobuyMinMarginPct) fails.push('margin ' + pct(m.marginPct) + ' < ' + cfg.autobuyMinMarginPct + '%');
     if (m.profitC < toCents(cfg.autobuyMinProfit)) fails.push('profit ' + eur(m.profitC) + ' < ' + eur(toCents(cfg.autobuyMinProfit)));
     if (!(m.vol7 >= cfg.minVolume7d)) fails.push('7d sales ' + m.vol7 + ' < ' + cfg.minVolume7d);
+    if (m.discountPct > -cfg.alertDiscountPct) fails.push('discount ' + pct(m.discountPct) + ' not at least -' + cfg.alertDiscountPct + '%');
+    if (L.priceCents < toCents(cfg.minOrder)) fails.push('under Skinport minimum order ' + eur(toCents(cfg.minOrder)));
     if (L.priceCents < toCents(cfg.autobuyMinPrice) || L.priceCents > toCents(cfg.autobuyMaxPrice)) fails.push('price outside auto-buy range');
     if (m.m7 > 0 && m.m30 > 0) {
       const drop = ((m.m30 - m.m7) / m.m30) * 100;
@@ -317,7 +335,7 @@
     if (L.currency && L.currency !== cfg.currency) fails.push('currency ' + L.currency + ' is not ' + cfg.currency);
     if (!fails.length) { r.tier = 'sure'; r.reasons.push('passes every auto-buy rule'); return r; }
     r.reasons = fails;
-    const dealLike = m.discountPct <= -cfg.alertDiscountPct || (m.marginPct >= cfg.autobuyMinMarginPct && m.profitC > 0);
+    const dealLike = m.discountPct <= -cfg.alertDiscountPct;
     if (dealLike && m.vol7 >= cfg.alertMinVolume7d) r.tier = 'alert';
     else if (dealLike) r.reasons.unshift('too few sales for an alert (' + m.vol7 + ' in 7d)');
     return r;
@@ -333,6 +351,7 @@
     if (L.sold) return 'already sold';
     if (ctx.busy) return 'another buy is in progress';
     if (ctx.pricingAgeMin == null || ctx.pricingAgeMin > cfg.maxPricingAgeMin) return 'price data missing or older than ' + cfg.maxPricingAgeMin + ' min';
+    if (L.priceCents < toCents(cfg.minOrder)) return 'under Skinport minimum order ' + eur(toCents(cfg.minOrder));
     if (L.priceCents > toCents(cfg.maxPricePerItem)) return 'price above hard max per item';
     const day = dayKey(now);
     const spent = attempts.filter((a) => dayKey(a.t) === day).reduce((s, a) => s + (a.priceC || 0), 0);
@@ -563,7 +582,7 @@
   }
 
   const Core = {
-    VERSION, DEFAULTS, SCHEMA, sanitizeCfg, toCents, eur, parseMoney, splitList, listHit, textMatches, containsAny,
+    VERSION, DEFAULTS, SCHEMA, sanitizeCfg, migrateCfg, toCents, eur, parseMoney, splitList, listHit, textMatches, containsAny,
     lockDaysFrom, parseCardText, metrics, resaleRef, evaluate, dayKey, checkGuards, toU8, msgpackDecode,
     decodeFrame, normalizeListing, extractListings, compactItems, compactHistory, toCSV, parseHotkey, hotkeyMatches,
   };
@@ -586,7 +605,12 @@
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
   const bootAt = Date.now();
   const S = {
-    cfg: sanitizeCfg(store.get('cfg', {})),
+    cfg: (() => {
+      const raw = store.get('cfg', {});
+      const cfg = sanitizeCfg(migrateCfg(raw));
+      if (raw && Number(raw.cfgVersion) !== cfg.cfgVersion && Object.keys(raw).length) store.set('cfg', cfg);
+      return cfg;
+    })(),
     listings: new Map(),
     evals: new Map(),
     cardsBySale: new Map(),

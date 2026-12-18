@@ -59,11 +59,13 @@ the alarm everywhere. Item pages and other Skinport pages don't show the panel.
 Buy at €10.00, resale reference €18.00 (cheapest other listing):
 list at €17.64 (2% undercut) → fee 8% = €1.41 → €16.23 → 2% buffer → €15.91.
 Net profit €5.91, margin 59.1%. At default settings, a 15% margin needs a price about
-23% under the reference.
+23% under the reference, but nothing alerts or gets bought unless it is at least 28% under.
 
 ## Tiers
 
 **SURE (auto-buy)**: every rule must pass:
+- price at least *Min discount %* (28) under the resale reference
+- price at least *Skinport minimum order* (€5): Skinport refuses checkouts under €5
 - net margin ≥ *Min net margin %* and net profit ≥ *Min net profit*
 - Skinport sales in 7 days ≥ *Min Skinport sales in 7 days*
 - price between *Min price* and *Max price*
@@ -73,9 +75,8 @@ Net profit €5.91, margin 59.1%. At default settings, a 15% margin needs a pric
 - listing data came from the network (has the English market name), and the price on the
   card matches the data
 
-**DEAL (alert)**: not sure, but the price is at least *Alert at discount %* under the
-resale reference, or it meets the margin rule and failed something else (e.g. volume
-below the auto-buy rule). The item also needs at least *Min Skinport sales in 7 days for
+**DEAL (alert)**: not sure, but the price is at least *Min discount %* under the
+resale reference (e.g. volume below the auto-buy rule, or under €5). The item also needs at least *Min Skinport sales in 7 days for
 an alert*, because items that almost never sell have unreliable medians.
 If listing data couldn't be read from the network, a card can still alert on Skinport's
 own shown discount (*Page-only alert at Skinport discount %*), after a 6-second wait.
@@ -117,6 +118,9 @@ resale reference, expected profit, margin, sale id, link, note.
 
 ## Settings (panel → Settings → Save)
 
+Settings saved by an older version are raised to the new minimums on first load
+(min discount 28%, min prices €5). Values you set higher are kept.
+
 ### Resale math
 | Setting | Default | Meaning |
 |---|---|---|
@@ -135,10 +139,10 @@ resale reference, expected profit, margin, sale id, link, note.
 ### What to show
 | Setting | Default | Meaning |
 |---|---|---|
-| Min price to consider (€) | 0.50 | Cheaper listings are hidden. |
-| Alert at discount % | 28 | Alert when the price is at least this far under the resale reference. |
+| Min price to consider (€) | 5 | Cheaper listings are hidden. €5 is Skinport's minimum order. |
+| Min discount % (alerts and auto-buy) | 28 | Nothing alerts or gets bought unless the price is at least this far under the resale reference. |
 | Min Skinport sales in 7 days for an alert | 3 | Cuts junk alerts on items that rarely sell. 0 = off. |
-| Page-only alert at Skinport discount % | 30 | Only used when listing data couldn't be read from the network. |
+| Page-only alert at Skinport discount % | 28 | Only used when listing data couldn't be read from the network. |
 | Blacklist | empty | Name parts separated by `\|`; matches are hidden completely. Example: `Sticker \|Graffiti`. |
 
 ### Auto-buy rules
@@ -147,7 +151,7 @@ resale reference, expected profit, margin, sale id, link, note.
 | Min net margin % | 15 | After fee, undercut and buffers. |
 | Min net profit (€) | 0.50 | Skips tiny wins on cheap items. |
 | Min Skinport sales in 7 days | 7 | Liquidity check. |
-| Min price / Max price (€) | 1 / 150 | Auto-buy price range. |
+| Min price / Max price (€) | 5 / 150 | Auto-buy price range. |
 | Max drop of 7d median vs 30d % | 5 | "Not falling" rule. |
 | Max trade-lock days | 8 | 0 = only instant items. |
 | Never auto-buy | `Doppler` | Still alerts, never buys. Doppler phases share one market name, so their reference price is unreliable. |
@@ -157,6 +161,7 @@ resale reference, expected profit, margin, sale id, link, note.
 |---|---|---|
 | Auto-buy enabled | on | Off = no buying and no dry-run log. The kill switch turns this off. |
 | Mode | dry | dry / rehearsal / live (see above). |
+| Skinport minimum order (€) | 5 | Skinport refuses checkouts under this. Cheaper items are never bought. |
 | Hard max price per item (€) | 150 | Never buys above this. |
 | Daily budget (€) | 100 | Per calendar day (your computer's time). |
 | Max buys per hour | 3 | |
@@ -208,7 +213,7 @@ checkout page), *Success message*.
 
 ## Tests
 
-- `node tests/run-tests.js`: 49 unit tests (fees, reference, tiers, guards, decoding, CSV).
+- `node tests/run-tests.js`: 55 unit tests (fees, reference, tiers, guards, decoding, CSV).
 - `tests/test.html`: the same tests in a browser (open the file).
 - `node tests/e2e-fake-site.js`: runs the script on a fake Skinport-like page (needs
   `npm i ws` and Playwright): hiding, badges, alerts, opened tabs, mute, dry-run,
