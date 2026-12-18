@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport Deal Scanner
 // @namespace    lovlyaskins
-// @version      1.1.4
+// @version      1.1.5
 // @description  Scans Skinport CS2 listings live, hides non-deals, alarms on deals, auto-buys only "sure" deals (dry-run by default). Profit is computed for reselling on Skinport.
 // @match        https://skinport.com/*
 // @run-at       document-start
@@ -24,7 +24,7 @@
    * 1. CONFIG
    * ===================================================================== */
 
-  const VERSION = '1.1.4';
+  const VERSION = '1.1.5';
 
   const DEFAULTS = {
     currency: 'EUR',
@@ -475,7 +475,7 @@
     // Other ids the card link might use instead of saleId.
     const altIds = [];
     for (const k of ['saleId', 'sale_id', 'id', 'itemId', 'item_id', 'assetId', 'assetid', 'productId']) {
-      if (o[k] != null && /^\d+$/.test(String(o[k])) && String(o[k]) !== String(id) && !altIds.includes(String(o[k]))) altIds.push(String(o[k]));
+      if (o[k] != null && /^[1-9]\d*$/.test(String(o[k])) && String(o[k]) !== String(id) && !altIds.includes(String(o[k]))) altIds.push(String(o[k]));
     }
     const um = typeof url === 'string' ? /\/(\d+)\/?$/.exec(url) : null;
     if (um && um[1] !== String(id) && !altIds.includes(um[1])) altIds.push(um[1]);
@@ -594,6 +594,7 @@
     considered: new Set(),
     mismatchIds: new Set(),
     alias: new Map(), // id found in a card link -> saleId of the network listing
+    bySlug: new Map(), // item slug (card links have no sale id) -> saleIds, newest last
     sample: { net: null, card: null },
     freezes: [], // { t, ms } long main-thread blocks
     blocker: null, // { t, desc } element that swallowed a click and covers most of the screen
@@ -805,6 +806,12 @@
       S.stats.netListings++;
       S.stats.lastNetAt = now;
       S.sample.net = { saleId: L.saleId, alt: (L.altIds || []).slice(0, 3), url: L.url };
+      const slug = slugOf(L.url);
+      if (slug && !L.sold) {
+        const ids = S.bySlug.get(slug) || [];
+        if (!ids.includes(L.saleId)) { ids.push(L.saleId); if (ids.length > 60) ids.shift(); }
+        S.bySlug.set(slug, ids);
+      }
       for (const a of L.altIds || []) {
         S.alias.set(a, L.saleId);
         const old = S.listings.get(a);
@@ -830,6 +837,7 @@
       }
       onListingChanged(L.saleId);
     }
+    scheduleScan();
     trimListings();
   }
 
@@ -948,6 +956,38 @@
     return m ? m[1] : null;
   }
 
+  // "/ru/item/ak-47-redline-field-tested/123" or "ak-47-redline-field-tested" -> "ak-47-redline-field-tested"
+  function slugOf(u) {
+    if (typeof u !== 'string' || !u) return null;
+    let p = u;
+    const m = /\/item\/([^?#]+)/.exec(u);
+    if (m) p = m[1];
+    else if (/^https?:/.test(u)) return null;
+    p = p.replace(/^\/+/, '').replace(/\/+$/, '').replace(/\/\d+$/, '');
+    return p && !p.includes('/') ? p.toLowerCase() : null;
+  }
+
+  // Skinport card links are "/item/<slug>" without the sale id. Bind the card to a network
+  // listing with the same slug and the same price that no other card on the page uses.
+  function matchBySlug(card, href, prev) {
+    if (prev && prev.href === href && prev.key && !prev.key.startsWith('href:')) {
+      const L = S.listings.get(prev.key);
+      if (L && !L.sold) return prev.key;
+    }
+    const ids = S.bySlug.get(slugOf(href));
+    if (!ids || !ids.length) return null;
+    const priceC = parseCardText(cardText(card)).priceCents;
+    if (priceC == null) return null;
+    for (let i = ids.length - 1; i >= 0; i--) {
+      const L = S.listings.get(ids[i]);
+      if (!L || L.sold || L.source === 'dom' || Math.abs(L.priceCents - priceC) > 1) continue;
+      const c = S.cardsBySale.get(ids[i]);
+      if (c && c !== card && c.isConnected) continue;
+      return ids[i];
+    }
+    return null;
+  }
+
   function itemUrl(L) {
     if (L.href) { try { return new URL(L.href, location.origin).toString(); } catch (_) { /* fall through */ } }
     if (L.url) {
@@ -968,10 +1008,11 @@
       cards++;
       const href = a.getAttribute('href');
       const raw = saleIdFromHref(href);
-      const key = raw ? S.alias.get(raw) || raw : 'href:' + href;
-      if (!S.sample.card) S.sample.card = href;
       const prev = CARDS.get(card);
-      if (!prev || prev.href !== href || !card.querySelector(':scope > .spds-badge')) {
+      const key = raw ? S.alias.get(raw) || raw : matchBySlug(card, href, prev) || 'href:' + href;
+      if (!S.sample.card) S.sample.card = href;
+      if (!prev || prev.href !== href || prev.key !== key || !card.querySelector(':scope > .spds-badge')) {
+        if (prev && prev.key !== key && S.cardsBySale.get(prev.key) === card) S.cardsBySale.delete(prev.key);
         CARDS.set(card, { href, key });
         S.cardsBySale.set(key, card);
         let L = S.listings.get(key);

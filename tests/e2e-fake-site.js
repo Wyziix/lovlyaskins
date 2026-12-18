@@ -53,7 +53,9 @@ const grid = document.querySelector('.grid');
 const euro = ${euro.toString()};
 function card(s) {
   const d = document.createElement('div'); d.className = 'ItemPreview'; d.style.cssText = 'height:200px;border:1px solid #ccc;padding:8px';
-  d.innerHTML = '<a class="ItemPreview-link" href="/ru/item/' + s.url + '/' + s.saleId + '"><div>Мгновенно</div><div class="price">' + euro(s.salePrice) +
+  // fake.slugOnly: like the real Skinport, the link has no sale id ("/item/<slug>")
+  d.dataset.sale = s.saleId;
+  d.innerHTML = '<a class="ItemPreview-link" href="/ru/item/' + s.url + (localStorage['fake.slugOnly'] ? '' : '/' + s.saleId) + '"><div>Мгновенно</div><div class="price">' + euro(s.salePrice) +
     '</div><div>-' + Math.round((1 - s.salePrice / s.suggestedPrice) * 100) + '%</div><div>Референтная цена ' + euro(s.suggestedPrice) + '</div><div>' + s.marketName + '</div></a>' +
     '<button class="cartbtn">В корзину</button>';
   d.querySelector('.cartbtn').onclick = () => { const c = JSON.parse(localStorage.cart || '[]'); c.push(s); localStorage.cart = JSON.stringify(c); updCart(); };
@@ -301,6 +303,31 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     const t = await panelText(page);
     check('panel shows sales data error', /No Skinport sales data yet: HTTP 503/.test(t), t.slice(0, 300));
     check('no would-buy without price data', !((await gm(page)).log || []).some((e) => e.result === 'would-buy'));
+  });
+
+  await scenario(browser, base, 'card links without sale id (real Skinport format): matched by item + price', { cfg: {} }, { 'fake.slugOnly': '1' }, async (page) => {
+    await page.locator('#spds-host >> text=ARM SOUND').click();
+    await page.waitForFunction(() => document.querySelector('[data-sale="1001"]'), null, { timeout: 8000 });
+    await page.waitForTimeout(2500);
+    const bySale = (id) => page.evaluate((id) => { const c = document.querySelector('[data-sale="' + id + '"]'); const b = c && c.querySelector('.spds-badge'); return { badge: b ? b.textContent : null, hide: c ? c.getAttribute('data-spds-hide') : 'NO CARD' }; }, id);
+    check('links really have no sale id', (await page.getAttribute('[data-sale="1001"] a', 'href')) === '/ru/item/ak-47-redline-field-tested-');
+    check('A gets SURE badge from network data', ((await bySale(1001)).badge || '').startsWith('SURE'), await bySale(1001));
+    check('C gets DEAL badge from network data', /^DEAL -33/.test((await bySale(1003)).badge || ''), await bySale(1003));
+    check('B hidden', (await bySale(1002)).hide === '1');
+    const panel = await panelText(page);
+    check('no "never matches" error', !/never matches/.test(panel), panel.slice(0, 400));
+    check('data-matched counts cards', /data-matched [1-9]/.test(panel), panel.slice(0, 400));
+    const wb = ((await gm(page)).log || []).filter((e) => e.result === 'would-buy');
+    check('would-buy for A with card on page', wb.length === 1 && wb[0].saleId === '1001' && /card on page: yes, page price matches/.test(wb[0].note), wb);
+  });
+
+  await scenario(browser, base, 'rehearsal with card links without sale id', { cfg: { buyMode: 'rehearsal' } }, { 'fake.slugOnly': '1' }, async (page) => {
+    await page.waitForURL(/\/ru\/cart/, { timeout: 12000 });
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem('__gm') || '{}')['buy.rehearsalOk'], null, { timeout: 8000 });
+    const g = await gm(page);
+    check('rehearsal-ok for A', (g.log || []).some((e) => e.result === 'rehearsal-ok' && e.saleId === '1001'), g.log);
+    check('cart holds A only', (await page.textContent('#items')) === 'Redline 10,00 €');
+    check('pay NOT clicked', (await page.evaluate(() => localStorage.paidClicks || '0')) === '0');
   });
 
   await scenario(browser, base, 'switching to live without a rehearsal is refused', { cfg: {} }, null, async (page) => {
