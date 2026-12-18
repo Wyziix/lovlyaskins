@@ -1,0 +1,5 @@
+# Captures from the browser can contain account data. Never commit them.
+captures/
+*.har
+skinport-capture-*.json
+node_modules/
