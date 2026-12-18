@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport Deal Scanner
 // @namespace    lovlyaskins
-// @version      1.1.2
+// @version      1.1.3
 // @description  Scans Skinport CS2 listings live, hides non-deals, alarms on deals, auto-buys only "sure" deals (dry-run by default). Profit is computed for reselling on Skinport.
 // @match        https://skinport.com/*
 // @run-at       document-start
@@ -24,7 +24,7 @@
    * 1. CONFIG
    * ===================================================================== */
 
-  const VERSION = '1.1.2';
+  const VERSION = '1.1.3';
 
   const DEFAULTS = {
     currency: 'EUR',
@@ -1683,6 +1683,14 @@ a{color:#58a6ff;text-decoration:none}
 
   function pill(text, cls) { return h('span', { class: 'pill ' + cls }, text); }
 
+  // Rebuild an element's children only when its content changed. Rebuilding on every render
+  // swapped buttons out between mousedown and mouseup, so clicks on them were lost.
+  function renderIf(el, key, build) {
+    if (el.__spdsKey === key) return;
+    el.__spdsKey = key;
+    build();
+  }
+
   function render() {
     if (!UI.root) return;
     const E = UI.els;
@@ -1694,17 +1702,21 @@ a{color:#58a6ff;text-decoration:none}
     const alarmPill = A.active || A.since
       ? h('span', { class: 'pill ' + (A.active ? 'live' : 'warn'), style: 'cursor:pointer', title: 'Click to acknowledge', on: { click: ack } }, (A.active ? 'ALARM' : 'NEW DEAL') + ' x')
       : '';
-    E.status.replaceChildren(
+    const statusKey = [leader, scanning, isMarketPage(), muted, A.armed, cfg.autobuyEnabled, cfg.buyMode, A.active, !!A.since].join('|');
+    renderIf(E.status, statusKey, () => E.status.replaceChildren(
       !leader ? pill('STANDBY', 'warn') : pill(scanning ? 'SCANNING' : isMarketPage() ? 'NO CARDS' : 'IDLE', scanning ? 'ok' : 'warn'), ' ',
       pill(muted ? 'MUTED' : A.armed ? 'ARMED' : 'NOT ARMED', muted ? 'warn' : A.armed ? 'ok' : 'err'), ' ',
       !cfg.autobuyEnabled ? pill('AUTO-BUY OFF', 'warn') : cfg.buyMode === 'live' ? pill('LIVE', 'live') : cfg.buyMode === 'rehearsal' ? pill('REHEARSAL', 'info') : pill('DRY-RUN', 'info'),
-      alarmPill ? ' ' : '', alarmPill);
+      alarmPill ? ' ' : '', alarmPill));
     E.standby.style.display = leader || !isMarketPage() ? 'none' : '';
     E.muteBtn.textContent = muted ? 'Unmute' : 'Mute';
     E.body.style.display = UI.collapsed ? 'none' : '';
     E.collapse.textContent = UI.collapsed ? '+' : '–';
-    E.health.replaceChildren(...(health.length ? health.map(([lvl, msg]) => h('div', { class: 'hl ' + lvl }, msg)) : [h('div', { class: 'cnt' }, 'Health: OK')]));
-    if (!A.armed && leader && !muted) E.health.appendChild(h('div', { class: 'hl warn' }, 'Click ARM SOUND once so alarms can play (browsers block sound until you click).'));
+    const armHint = !A.armed && leader && !muted;
+    renderIf(E.health, JSON.stringify([health, armHint]), () => {
+      E.health.replaceChildren(...(health.length ? health.map(([lvl, msg]) => h('div', { class: 'hl ' + lvl }, msg)) : [h('div', { class: 'cnt' }, 'Health: OK')]));
+      if (armHint) E.health.appendChild(h('div', { class: 'hl warn' }, 'Click ARM SOUND once so alarms can play (browsers block sound until you click).'));
+    });
     const age = pricingAgeMin();
     E.pricing.textContent = P.hist
       ? 'Sales data: ' + Object.keys(P.hist).length + ' items, ' + Math.round(age) + ' min old' + (P.items ? '' : ' (lowest listings not loaded)') + (P.err ? ' | last error: ' + P.err : '')
@@ -1738,6 +1750,9 @@ a{color:#58a6ff;text-decoration:none}
 
   function renderDeals() {
     const E = UI.els;
+    const key = S.deals.map((d) => d.t + ':' + d.saleId + ':' + d.tier + ':' + onPage(d.saleId)).join(',');
+    if (E.dealsBox.__spdsKey === key) return;
+    E.dealsBox.__spdsKey = key;
     if (!S.deals.length) { E.dealsBox.replaceChildren(h('div', { class: 'muted' }, 'No deals yet. Deals and sure deals show up here.')); return; }
     const rows = S.deals.map((d) => h('tr', null,
       h('td', null, hhmm(d.t)),
@@ -1754,6 +1769,9 @@ a{color:#58a6ff;text-decoration:none}
   function renderLog() {
     const log = getLog().slice(-80).reverse();
     const E = UI.els;
+    const key = JSON.stringify(log);
+    if (E.logTable.__spdsKey === key) return;
+    E.logTable.__spdsKey = key;
     if (!log.length) { E.logTable.replaceChildren(h('div', { class: 'muted' }, 'Empty. Dry-run "would-buy" entries, skips, rehearsals and buys appear here.')); return; }
     const rows = log.map((e) => h('tr', null,
       h('td', null, hhmm(e.t)),

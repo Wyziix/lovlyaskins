@@ -196,6 +196,17 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     check('"find" only for deals with a card on the page',
       (await page.locator('#spds-host tr', { hasText: 'Glock-18' }).getByRole('button', { name: 'find' }).count()) === 0 &&
       (await page.locator('#spds-host tr', { hasText: 'Printstream' }).getByRole('button', { name: 'find' }).count()) === 1);
+    {
+      // A human click holds the button ~100-300 ms. If the panel rebuilds the row meanwhile, the click is lost.
+      const n0 = (await tabs(page)).length;
+      const box = await page.locator('#spds-host tr', { hasText: 'Glock-18' }).getByRole('button', { name: 'open' }).boundingBox();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.waitForTimeout(1300);
+      await page.mouse.up();
+      await page.waitForTimeout(300);
+      check('slow click on "open" during an alarm still works', (await tabs(page)).length === n0 + 1);
+    }
     await page.locator('#spds-host >> text=ACKNOWLEDGE').click();
     await page.waitForTimeout(400);
     check('acknowledge stops alarm', !/ALARM|NEW DEAL/.test(await panelText(page)));
