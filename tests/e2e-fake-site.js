@@ -210,6 +210,12 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     await page.locator('#spds-host >> text=ACKNOWLEDGE').click();
     await page.waitForTimeout(400);
     check('acknowledge stops alarm', !/ALARM|NEW DEAL/.test(await panelText(page)));
+    check('acknowledge clears card highlights', (await page.evaluate(() => document.querySelectorAll('[data-spds-hl]').length)) === 0);
+    await page.evaluate(() => { const d = document.createElement('div'); d.id = 'ghost'; d.className = 'modal-backdrop'; d.style.cssText = 'position:fixed;inset:0;z-index:999;opacity:0'; document.body.appendChild(d); });
+    await page.mouse.click(300, 300);
+    await page.waitForTimeout(400);
+    check('health box names an invisible overlay that eats clicks', /covering the page: div#ghost\.modal-backdrop/.test(await panelText(page)), (await panelText(page)).slice(0, 500));
+    await page.evaluate(() => document.getElementById('ghost').remove());
     await page.locator('#spds-host').getByRole('button', { name: 'Mute', exact: true }).click();
     await page.waitForTimeout(400);
     check('mute shows MUTED and persists', /MUTED/.test(await panelText(page)) && (await gm(page))['ui.muted'] === true);

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport Deal Scanner
 // @namespace    lovlyaskins
-// @version      1.1.3
+// @version      1.1.4
 // @description  Scans Skinport CS2 listings live, hides non-deals, alarms on deals, auto-buys only "sure" deals (dry-run by default). Profit is computed for reselling on Skinport.
 // @match        https://skinport.com/*
 // @run-at       document-start
@@ -24,7 +24,7 @@
    * 1. CONFIG
    * ===================================================================== */
 
-  const VERSION = '1.1.3';
+  const VERSION = '1.1.4';
 
   const DEFAULTS = {
     currency: 'EUR',
@@ -595,6 +595,8 @@
     mismatchIds: new Set(),
     alias: new Map(), // id found in a card link -> saleId of the network listing
     sample: { net: null, card: null },
+    freezes: [], // { t, ms } long main-thread blocks
+    blocker: null, // { t, desc } element that swallowed a click and covers most of the screen
     deals: [],
     errors: [],
     showAll: false,
@@ -658,6 +660,12 @@
     if (!P.hist) w.push(['err', 'No Skinport sales data yet' + (P.err ? ': ' + P.err : ' (loading…)') + '. Hiding is paused.']);
     else if (pricingAgeMin() > S.cfg.maxPricingAgeMin) w.push(['warn', 'Sales data is ' + Math.round(pricingAgeMin()) + ' min old' + (P.err ? ' (' + P.err + ')' : '') + '. Auto-buy blocked.']);
     if (S.mismatchIds.size) w.push(['warn', S.mismatchIds.size + ' listing(s) where card price ≠ data price. Auto-buy blocked for those.']);
+    const fz = S.freezes.filter((f) => now - f.t < 10 * 60e3);
+    if (fz.length) {
+      const worst = fz.reduce((a, b) => (b.ms > a.ms ? b : a));
+      w.push(['warn', 'Page froze ' + fz.length + 'x in the last 10 min (worst ' + (worst.ms / 1000).toFixed(1) + ' s at ' + new Date(worst.t).toLocaleTimeString() + ').']);
+    }
+    if (S.blocker && now - S.blocker.t < 10 * 60e3) w.push(['warn', 'A click hit something covering the page: ' + S.blocker.desc]);
     const recent = S.errors.filter((e) => now - e.t < 60000 && e.where !== 'pricing');
     if (recent.length) w.push(['warn', 'Errors in the last minute: ' + recent.slice(-3).map((e) => e.where + ': ' + e.msg).join(' | ')]);
     return w;
@@ -1066,8 +1074,8 @@
   const CSS = `
 [data-spds-hide="1"]{display:none!important}
 [data-spds-dim="1"]{opacity:.35!important}
-[data-spds-hl="1"]{outline:3px solid #ff2d2d!important;outline-offset:-3px;animation:spdsPulse 1s ease-in-out infinite!important}
-@keyframes spdsPulse{0%,100%{box-shadow:0 0 0 0 rgba(255,45,45,.85)}50%{box-shadow:0 0 22px 8px rgba(255,45,45,.85)}}
+[data-spds-hl="1"]{outline:3px solid #ff2d2d!important;outline-offset:-3px;animation:spdsPulse 1s steps(2,jump-none) 8!important}
+@keyframes spdsPulse{0%{outline-color:#ff2d2d}100%{outline-color:#ffd43b}}
 .spds-badge{position:absolute;top:6px;left:6px;right:6px;z-index:6;font:600 11px/1.35 system-ui,Segoe UI,sans-serif;padding:3px 6px;border-radius:4px;color:#fff;text-align:left;pointer-events:auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .spds-badge.sure{background:#0b8a3e}
 .spds-badge.alert{background:#d9480f}
@@ -1171,6 +1179,7 @@
     requestRender();
   }
   function ackLocal() {
+    for (const c of document.querySelectorAll('[data-spds-hl]')) c.removeAttribute('data-spds-hl');
     A.active = false;
     A.kind = null;
     A.since = 0;
@@ -1880,7 +1889,31 @@ a{color:#58a6ff;text-decoration:none}
     requestRender();
   }
 
+  // Diagnostics for "the page stops reacting": long main-thread blocks, and clicks that land
+  // on an element covering most of the screen (an invisible overlay). Both only observe.
+  function startDiagnostics() {
+    try {
+      new PerformanceObserver((list) => {
+        for (const e of list.getEntries()) if (e.duration >= 300) { S.freezes.push({ t: Date.now(), ms: Math.round(e.duration) }); if (S.freezes.length > 30) S.freezes.shift(); }
+      }).observe({ type: 'longtask', buffered: false });
+    } catch (_) { /* not supported */ }
+    window.addEventListener('pointerdown', (e) => {
+      try {
+        const el = e.target;
+        if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement || el.id === 'spds-host') return;
+        const r = el.getBoundingClientRect();
+        if (r.width < innerWidth * 0.8 || r.height < innerHeight * 0.8) return;
+        if (el.querySelector && el.querySelector('a[href*="/item/"]')) return; // normal page container
+        const cs = getComputedStyle(el);
+        const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).slice(0, 3).join('.') : '';
+        S.blocker = { t: Date.now(), desc: el.tagName.toLowerCase() + (el.id ? '#' + el.id : '') + (cls ? '.' + cls : '') + ' (' + cs.position + ', z-index ' + cs.zIndex + ', opacity ' + cs.opacity + ')' };
+        requestRender();
+      } catch (_) { /* ignore */ }
+    }, { capture: true, passive: true });
+  }
+
   function boot() {
+    startDiagnostics();
     injectCss();
     leaderTick();
     if (isMarketPage() || isCartPage() || loadBuyState()) mountPanel();
