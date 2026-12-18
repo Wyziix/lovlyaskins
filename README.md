@@ -192,7 +192,8 @@ checkout page), *Success message*.
   card price ≠ data price, recent errors. Green "Health: OK" when all is fine.
 - Counters: cards shown/hidden, cards matched to network data, deals, sure, would-buy,
   spent today, network traffic seen.
-- Tabs: Deals (last 40 alerts), Purchase log, Settings.
+- Tabs: Deals (last 40 alerts), Purchase log, Settings. In Deals, **open** opens the
+  listing in a new tab and **find** scrolls to the card if it's on the current page.
 
 ## Known limits
 

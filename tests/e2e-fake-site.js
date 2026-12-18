@@ -186,6 +186,16 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     const titles = [];
     for (let i = 0; i < 4; i++) { titles.push(await page.title()); await page.waitForTimeout(450); }
     check('title flashes', titles.some((x) => /!!!/.test(x)), titles);
+    const before = (await tabs(page)).length;
+    await page.locator('#spds-host tr', { hasText: 'Glock-18' }).getByRole('button', { name: 'open' }).click();
+    await page.locator('#spds-host').getByRole('link', { name: 'M4A1-S | Printstream (Minimal Wear)' }).click();
+    await page.waitForTimeout(300);
+    const after = await tabs(page);
+    check('deal "open" button and name link open via Tampermonkey (active tab, no window.open)',
+      after.length === before + 2 && after.slice(-2).every((x) => x.active) && /\/1004$/.test(after[after.length - 2].url) && /\/1003$/.test(after[after.length - 1].url) && page.context().pages().length === 1, after);
+    check('"find" only for deals with a card on the page',
+      (await page.locator('#spds-host tr', { hasText: 'Glock-18' }).getByRole('button', { name: 'find' }).count()) === 0 &&
+      (await page.locator('#spds-host tr', { hasText: 'Printstream' }).getByRole('button', { name: 'find' }).count()) === 1);
     await page.locator('#spds-host >> text=ACKNOWLEDGE').click();
     await page.waitForTimeout(400);
     check('acknowledge stops alarm', !/ALARM|NEW DEAL/.test(await panelText(page)));

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport Deal Scanner
 // @namespace    lovlyaskins
-// @version      1.1.0
+// @version      1.1.1
 // @description  Scans Skinport CS2 listings live, hides non-deals, alarms on deals, auto-buys only "sure" deals (dry-run by default). Profit is computed for reselling on Skinport.
 // @match        https://skinport.com/*
 // @run-at       document-start
@@ -24,7 +24,7 @@
    * 1. CONFIG
    * ===================================================================== */
 
-  const VERSION = '1.1.0';
+  const VERSION = '1.1.1';
 
   const DEFAULTS = {
     currency: 'EUR',
@@ -1680,16 +1680,25 @@ a{color:#58a6ff;text-decoration:none}
 
   const hhmm = (t) => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
+  // Links open through Tampermonkey: a plain window.open/target=_blank tab keeps a link to this tab,
+  // and Skinport then treats it as its Steam login popup ("You are being logged in").
+  function itemLink(url, text, title) {
+    return h('a', { href: url, title: title || url, rel: 'noopener noreferrer', on: { click: (e) => { e.preventDefault(); openTab(url, true); } } }, text);
+  }
+  const onPage = (saleId) => { const c = S.cardsBySale.get(saleId); return !!(c && c.isConnected); };
+
   function renderDeals() {
     const E = UI.els;
     if (!S.deals.length) { E.dealsBox.replaceChildren(h('div', { class: 'muted' }, 'No deals yet. Deals and sure deals show up here.')); return; }
     const rows = S.deals.map((d) => h('tr', null,
       h('td', null, hhmm(d.t)),
       h('td', { class: 't-' + d.tier }, d.tier === 'sure' ? 'SURE' : 'DEAL'),
-      h('td', null, d.url ? h('a', { href: d.url, target: '_blank', title: d.reasons.join('\n') }, d.name) : d.name),
+      h('td', null, d.url ? itemLink(d.url, d.name, d.reasons.join('\n')) : d.name),
       h('td', null, eur(d.priceC)),
       h('td', null, d.profitC != null ? eur(d.profitC) + ' ' + pct(d.marginPct) : pct(d.discountPct)),
-      h('td', null, h('button', { on: { click: () => { const c = S.cardsBySale.get(d.saleId); if (c && c.isConnected) c.scrollIntoView({ block: 'center' }); else if (d.url) window.open(d.url, '_blank'); } } }, 'show'))));
+      h('td', null,
+        d.url ? h('button', { title: 'Open the listing in a new tab', on: { click: () => openTab(d.url, true) } }, 'open') : null,
+        onPage(d.saleId) ? h('button', { title: 'Scroll to the card on this page', on: { click: () => S.cardsBySale.get(d.saleId).scrollIntoView({ block: 'center' }) } }, 'find') : null)));
     E.dealsBox.replaceChildren(h('table', null, h('tr', null, ...['time', '', 'item', 'price', 'profit', ''].map((x) => h('th', null, x))), ...rows));
   }
 
@@ -1701,7 +1710,7 @@ a{color:#58a6ff;text-decoration:none}
       h('td', null, hhmm(e.t)),
       h('td', null, e.mode),
       h('td', { title: e.note, class: e.result === 'bought' || e.result === 'would-buy' ? 't-sure' : e.result === 'stopped' ? 't-alert' : '' }, e.result),
-      h('td', { title: e.note }, e.url ? h('a', { href: e.url, target: '_blank' }, e.name) : e.name),
+      h('td', { title: e.note }, e.url ? itemLink(e.url, e.name) : e.name),
       h('td', null, eur(e.priceC)),
       h('td', null, e.profitC != null ? eur(e.profitC) : '–')));
     E.logTable.replaceChildren(h('table', null, h('tr', null, ...['time', 'mode', 'result', 'item', 'price', 'exp. profit'].map((x) => h('th', null, x))), ...rows));
