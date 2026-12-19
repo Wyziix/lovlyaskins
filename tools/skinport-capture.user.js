@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport capture (stage 0)
 // @namespace    lovlyaskins
-// @version      0.1.0
+// @version      0.1.1
 // @description  Records Skinport fetch/XHR/websocket traffic and the rendered page so the deal scanner can be built from real data. Saves a local JSON file; sends nothing anywhere.
 // @match        https://skinport.com/*
 // @match        https://*.skinport.com/*
@@ -23,7 +23,7 @@
   if (W.__spCaptureLoaded) return;
   W.__spCaptureLoaded = true;
 
-  const VERSION = '0.1.0';
+  const VERSION = '0.1.1';
   const BODY_CAP = 300 * 1024;          // per HTTP body
   const WS_FRAME_CAP = 64 * 1024;       // per websocket frame
   const MAX_HTTP = 2000;
@@ -158,7 +158,7 @@
   // ---------- fetch ----------
   const nativeFetch = W.fetch;
   if (typeof nativeFetch === 'function') {
-    W.fetch = function (input, init) {
+    const hookedFetch = function (input, init) {
       const p = nativeFetch.apply(this, arguments);
       try {
         const url = typeof input === 'string' ? input : (input && input.url) || String(input);
@@ -170,6 +170,7 @@
       } catch (_) { /* never break the site */ }
       return p;
     };
+    if (!setProp(W, 'fetch', hookedFetch)) (cap.hookErrors = cap.hookErrors || []).push('fetch: locked, not recorded');
   }
 
   async function readFetch(e, res) {
@@ -192,26 +193,55 @@
     } catch (err) { e.readError = String(err); }
   }
 
-  // ---------- XHR ----------
-  const XP = W.XMLHttpRequest && W.XMLHttpRequest.prototype;
-  if (XP) {
-    const open = XP.open;
-    const send = XP.send;
-    XP.open = function (method, url) {
-      try { this.__spc = { method: String(method).toUpperCase(), url: String(url) }; } catch (_) { /* ignore */ }
-      return open.apply(this, arguments);
-    };
-    XP.send = function (body) {
-      try {
-        const m = this.__spc;
-        if (m && !isNoise(m.url)) {
-          const e = newHttp('xhr', m.method, m.url, body);
-          if (e) this.addEventListener('loadend', () => readXhr(e, this));
-        }
-      } catch (_) { /* ignore */ }
-      return send.apply(this, arguments);
-    };
+  // Skinport (or an extension) can make XMLHttpRequest.prototype.send / WebSocket.prototype.send
+  // read-only. Plain assignment then throws and used to kill this whole script, so no panel showed.
+  function setProp(obj, k, v) {
+    try { obj[k] = v; if (obj[k] === v) return true; } catch (_) { /* read-only */ }
+    try { Object.defineProperty(obj, k, { value: v, writable: true, configurable: true }); return obj[k] === v; } catch (_) { return false; }
   }
+  cap.hookErrors = cap.hookErrors || [];
+
+  // ---------- XHR ----------
+  try {
+    const NX = W.XMLHttpRequest;
+    const XP = NX && NX.prototype;
+    if (XP) {
+      const open = XP.open;
+      const send = XP.send;
+      const okOpen = setProp(XP, 'open', function (method, url) {
+        try { this.__spc = { method: String(method).toUpperCase(), url: String(url) }; } catch (_) { /* ignore */ }
+        return open.apply(this, arguments);
+      });
+      const okSend = okOpen && setProp(XP, 'send', function (body) {
+        try {
+          const m = this.__spc;
+          if (m && !isNoise(m.url)) {
+            const e = newHttp('xhr', m.method, m.url, body);
+            if (e) this.addEventListener('loadend', () => readXhr(e, this));
+          }
+        } catch (_) { /* ignore */ }
+        return send.apply(this, arguments);
+      });
+      if (!(okOpen && okSend)) {
+        if (okOpen) setProp(XP, 'open', open);
+        // Fallback: wrap the constructor and record each request when it finishes.
+        const Wx = class XMLHttpRequest extends NX {
+          constructor() {
+            super();
+            this.addEventListener('loadend', () => {
+              try {
+                const url = this.responseURL;
+                if (!url || isNoise(url)) return;
+                const e = newHttp('xhr', '?', url, null);
+                if (e) readXhr(e, this);
+              } catch (_) { /* ignore */ }
+            });
+          }
+        };
+        if (!setProp(W, 'XMLHttpRequest', Wx)) cap.hookErrors.push('xhr: locked, not recorded');
+      }
+    }
+  } catch (err) { cap.hookErrors.push('xhr: ' + err); }
 
   function readXhr(e, x) {
     try {
@@ -237,13 +267,13 @@
     };
     Wrapped.prototype = NativeWS.prototype;
     for (const k of ['CONNECTING', 'OPEN', 'CLOSING', 'CLOSED']) Wrapped[k] = NativeWS[k];
-    W.WebSocket = Wrapped;
+    if (!setProp(W, 'WebSocket', Wrapped)) cap.hookErrors.push('ws: locked, not recorded');
 
     const nativeSend = NativeWS.prototype.send;
-    NativeWS.prototype.send = function (data) {
+    if (!setProp(NativeWS.prototype, 'send', function (data) {
       try { const s = tracked.get(this); if (s) frame(s, 'out', data); } catch (_) { /* ignore */ }
       return nativeSend.apply(this, arguments);
-    };
+    })) cap.hookErrors.push('ws send: locked, outgoing frames not recorded');
 
     function track(ws, url) {
       const s = { id: cap.sockets.length + 1, url: absUrl(String(url)), openedAt: Date.now(), closedAt: null };
@@ -386,6 +416,7 @@
         viewport: { w: innerWidth, h: innerHeight },
         counts: { http: http.length, sockets: cap.sockets.length, wsFrames: ws.length },
         dropped: cap.dropped,
+        hookErrors: cap.hookErrors || [],
       },
       sockets: cap.sockets.map((s) => Object.assign({}, s, { url: redactUrl(s.url) })),
       http,
