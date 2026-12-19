@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport Deal Scanner
 // @namespace    lovlyaskins
-// @version      1.1.8
+// @version      1.2.0
 // @description  Scans Skinport CS2 listings live, hides non-deals, alarms on deals, auto-buys only "sure" deals (dry-run by default). Profit is computed for reselling on Skinport.
 // @match        https://skinport.com/*
 // @run-at       document-start
@@ -24,7 +24,7 @@
    * 1. CONFIG
    * ===================================================================== */
 
-  const VERSION = '1.1.8';
+  const VERSION = '1.2.0';
 
   const DEFAULTS = {
     cfgVersion: 2,
@@ -41,6 +41,9 @@
     min24hVolumeForMedian: 3,
     useLowestListing: true,
     useSuggested: false,
+    useLastSales: true, // median of the latest sales read from the item page
+    lastSalesCount: 10,
+    lastSalesMaxAgeH: 12,
     // what to show
     minPriceToShow: 5,
     alertDiscountPct: 28, // hard minimum for alerts AND auto-buy
@@ -58,6 +61,8 @@
     maxTrendDropPct: 5,
     maxLockDays: 8,
     noAutobuyList: 'Doppler',
+    autobuyNeedsLastSales: true,
+    lastSalesWaitSec: 20,
     // buyer + limits
     autobuyEnabled: true,
     buyMode: 'dry', // dry | rehearsal | live
@@ -99,6 +104,9 @@
       ['useMedian24h', 'Reference: 24h median sale', 'bool', 'Median Skinport sale price, last 24 hours.'],
       ['min24hVolumeForMedian', 'Min 24h sales to use 24h median', 'num', 'Ignore the 24h median below this many sales.'],
       ['useLowestListing', 'Reference: lowest other listing', 'bool', 'Cheapest other listing of the same item (refreshed every 5 min).'],
+      ['useLastSales', 'Reference: median of the latest sales', 'bool', 'Read from the item page ("Latest sales") in the tab the scanner opens. The most direct check of what this item really sells for.'],
+      ['lastSalesCount', 'Latest sales to use', 'num', 'How many of the newest sales go into the median (Skinport shows 10).'],
+      ['lastSalesMaxAgeH', 'Reuse latest sales for (hours)', 'num', 'After this, the item page is read again.'],
       ['useSuggested', 'Reference: Skinport suggested price', 'bool', 'Skinport\'s own "reference price". Off by default.'],
     ]],
     ['What to show', [
@@ -118,6 +126,8 @@
       ['autobuyMaxPrice', 'Max price (€)', 'num', ''],
       ['maxTrendDropPct', 'Max drop of 7d median vs 30d %', 'num', '"Not falling" rule. 5 = 7d median may be at most 5% under the 30d median.'],
       ['maxLockDays', 'Max trade-lock days', 'num', '0 = only instant items.'],
+      ['autobuyNeedsLastSales', 'Check latest sales before buying', 'bool', 'Opens the item page in a background tab, reads its latest sales, and only buys if the deal still passes with them.'],
+      ['lastSalesWaitSec', 'Wait for latest sales (s)', 'num', 'If the item page could not be read in this time, the deal is skipped.'],
       ['noAutobuyList', 'Never auto-buy (still alerts)', 'text', 'Name parts separated by |. Doppler is here because all phases share one market name.'],
     ]],
     ['Buyer and limits', [
@@ -300,9 +310,35 @@
     };
   }
 
+  // Rows of the item page "Latest sales" list -> [{ t, p (cents), f (float) }], newest first.
+  function parseSalesRows(rows) {
+    const out = [];
+    for (const r of rows || []) {
+      const ms = moniesIn(r.price);
+      if (!ms.length) continue;
+      const t = Date.parse(String(r.date || '').trim());
+      const fm = /(?:^|\s)(0[.,]\d{2,})(?=\s|$)/.exec(String(r.info || ''));
+      out.push({ t: isNaN(t) ? null : t, p: toCents(ms[ms.length - 1]), f: fm ? parseFloat(fm[1].replace(',', '.')) : null });
+    }
+    return out;
+  }
+  // Stored latest sales -> summary, or null when missing, too few or too old.
+  function salesSummary(entry, cfg, now) {
+    if (!entry || !Array.isArray(entry.sales) || now - (entry.at || 0) > cfg.lastSalesMaxAgeH * 3600e3) return null;
+    const ps = entry.sales.slice(0, Math.max(1, cfg.lastSalesCount)).map((x) => x.p).filter((p) => p > 0);
+    if (ps.length < 3) return null;
+    const sorted = ps.slice().sort((a, b) => a - b);
+    const mid = sorted.length >> 1;
+    const med = sorted.length % 2 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+    const ts = entry.sales.slice(0, ps.length).map((x) => x.t).filter((t) => t != null);
+    const spanDays = ts.length >= 2 ? (Math.max(...ts) - Math.min(...ts)) / 864e5 : null;
+    return { n: ps.length, med, low: sorted[0], high: sorted[sorted.length - 1], spanDays, at: entry.at };
+  }
+
   // Resale reference = lowest of the enabled sources.
-  function resaleRef(priceC, h, it, cfg) {
+  function resaleRef(priceC, h, it, cfg, ls) {
     const c = [];
+    if (ls && cfg.useLastSales) c.push(['median of last ' + ls.n + ' sales', ls.med]);
     if (h) {
       if (cfg.useMedian7d && h.m7 > 0 && h.v7 > 0) c.push(['7d median', h.m7]);
       if (cfg.useMedian24h && h.m1 > 0 && h.v1 >= cfg.min24hVolumeForMedian) c.push(['24h median', h.m1]);
@@ -334,13 +370,14 @@
     }
     const h = data && data.hist ? data.hist[L.name] : null;
     const it = data && data.items ? data.items[L.name] : null;
-    const ref = resaleRef(L.priceCents, h, it, cfg);
+    const ls = data && data.ls && cfg.useLastSales ? salesSummary(data.ls[L.name], cfg, Date.now()) : null;
+    const ref = resaleRef(L.priceCents, h, it, cfg, ls);
     if (!ref) { r.reasons.push('no Skinport sales data for this item'); return r; }
     const m = metrics(L.priceCents, ref.refCents, L.lockDays, cfg);
     Object.assign(m, {
       refC: ref.refCents, basis: ref.basis,
       vol7: h ? h.v7 || 0 : 0, vol1: h ? h.v1 || 0 : 0,
-      m7: h ? h.m7 : null, m30: h ? h.m30 : null,
+      m7: h ? h.m7 : null, m30: h ? h.m30 : null, ls,
     });
     r.m = m;
     const fails = [];
@@ -618,7 +655,7 @@
 
   const Core = {
     VERSION, DEFAULTS, SCHEMA, sanitizeCfg, migrateCfg, toCents, eur, parseMoney, splitList, listHit, textMatches, containsAny,
-    lockDaysFrom, parseCardText, wearOf, moniesIn, metrics, resaleRef, evaluate, dayKey, checkGuards, toU8, msgpackDecode,
+    lockDaysFrom, parseCardText, wearOf, moniesIn, parseSalesRows, salesSummary, metrics, resaleRef, evaluate, dayKey, checkGuards, toU8, msgpackDecode,
     decodeFrame, normalizeListing, extractListings, compactItems, compactHistory, toCSV, parseHotkey, hotkeyMatches,
   };
   if (typeof module === 'object' && module && module.exports) { module.exports = Core; return; }
@@ -656,6 +693,9 @@
     bySlug: new Map(), // item slug (card links have no sale id) -> saleIds, newest last
     sample: { net: null, card: null },
     freezes: [], // { t, ms } long main-thread blocks
+    lsRev: null, // revision of the stored latest sales
+    lsAsked: new Map(), // market name -> time an item tab was opened to read latest sales
+    lsWait: new Map(), // saleId -> time auto-buy stops waiting for latest sales
     blocker: null, // { t, desc } element that swallowed a click and covers most of the screen
     deals: [],
     errors: [],
@@ -916,7 +956,7 @@
    * 6. PRICING DATA (Skinport public API, bulk, cached in GM storage)
    * ===================================================================== */
 
-  const P = { items: null, hist: null, itemsAt: 0, histAt: 0, err: null, backoff: 0, nextTry: 0, loading: false };
+  const P = { ls: {}, items: null, hist: null, itemsAt: 0, histAt: 0, err: null, backoff: 0, nextTry: 0, loading: false };
   const ITEMS_TTL = 5 * 60e3;
   const HIST_TTL = 15 * 60e3;
 
@@ -1066,6 +1106,67 @@
   }
   const isExactUrl = (u) => /\/item\/[^#?]+\/\d+(?:[?#]|$)/.test(u || '');
 
+  // Open the item page in a background tab so it can read "Latest sales" (unless just asked).
+  function requestLastSales(L) {
+    const now = Date.now();
+    if (!L.name || now - (S.lsAsked.get(L.name) || 0) < 60e3) return;
+    const url = itemUrl(L);
+    if (!url) return;
+    S.lsAsked.set(L.name, now);
+    openTab(url, false);
+  }
+
+  // Item page: read the "Latest sales" list and store it for the scanning tab.
+  const isItemPage = () => /\/item\//.test(location.pathname);
+  function readLastSales() {
+    if (!isItemPage()) return;
+    const t0 = Date.now();
+    let clicked = false, lastCount = -1;
+    const iv = setInterval(() => {
+      try {
+        const rows = [...document.querySelectorAll('.ItemHistoryList-row')];
+        if (!rows.length && !clicked && Date.now() - t0 > 3000) {
+          const tab = [...document.querySelectorAll('.ItemHistory-link, [role="tab"]')].find((e) => /latest sales|последние продажи/i.test(e.textContent || ''));
+          if (tab) { tab.click(); clicked = true; }
+        }
+        const stable = rows.length && rows.length === lastCount;
+        lastCount = rows.length;
+        if (!stable && Date.now() - t0 < 25000) return;
+        clearInterval(iv);
+        const sales = parseSalesRows(rows.map((r) => {
+          const c = r.querySelectorAll('.ItemHistoryList-col');
+          return { date: c[0] ? c[0].textContent : '', info: c[1] ? c[1].textContent : '', price: c.length ? c[c.length - 1].textContent : '' };
+        }));
+        if (!sales.length) return;
+        const hm = /^#spds-([^-]+)-/.exec(location.hash);
+        const tm = /^(.+?)\s+[-–]\s+(?:Counter-Strike|CS2|CS:GO)/.exec(document.title);
+        const all = store.get('lastSales', {});
+        const entry = { at: Date.now(), sales, page: location.pathname };
+        if (tm) all[tm[1].trim()] = entry;
+        if (hm) all['sale:' + decodeURIComponent(hm[1])] = entry;
+        const keys = Object.keys(all);
+        if (keys.length > 300) keys.sort((a, b) => all[a].at - all[b].at).slice(0, keys.length - 300).forEach((k) => delete all[k]);
+        store.set('lastSales', all);
+        store.set('lastSales.rev', Date.now());
+      } catch (e) { clearInterval(iv); report('latest sales', e); }
+    }, 1000);
+  }
+
+  // Scanning tab: pick up latest sales stored by item tabs.
+  function syncLastSales() {
+    const rev = store.get('lastSales.rev', 0);
+    if (rev === S.lsRev) return;
+    S.lsRev = rev;
+    const all = store.get('lastSales', {});
+    for (const k of Object.keys(all)) {
+      if (!k.startsWith('sale:')) continue;
+      const L = S.listings.get(k.slice(5));
+      if (L && L.name && !(all[L.name] && all[L.name].at >= all[k].at)) all[L.name] = all[k];
+    }
+    P.ls = all;
+    reevaluateAll();
+  }
+
   // Runs in a tab the scanner opened: warn when the page doesn't show the deal's price.
   function checkOpenedOffer() {
     const m = /#spds-([^-]+)-(\d+)$/.exec(location.hash);
@@ -1175,6 +1276,7 @@
       lines.push('List at ' + eur(m.listC) + ', fee ' + eur(m.feeC) + ', buffer ' + m.bufferPct + '% -> ' + eur(m.safeC));
       lines.push('Net profit ' + eur(m.profitC) + ' (' + pct(m.marginPct) + '), 7d sales ' + m.vol7 + ', 24h ' + m.vol1);
       if (m.m7 && m.m30) lines.push('Median 7d ' + eur(m.m7) + ' vs 30d ' + eur(m.m30));
+      if (m.ls) lines.push('Latest ' + m.ls.n + ' sales: median ' + eur(m.ls.med) + ', low ' + eur(m.ls.low) + ', high ' + eur(m.ls.high) + (m.ls.spanDays != null ? ', over ' + m.ls.spanDays.toFixed(1) + ' days' : ''));
     }
     lines.push('Source: ' + L.source + (L.lockDays ? ' | lock ' + Math.ceil(L.lockDays) + 'd' : ''));
     lines.push(ev.reasons.join('\n'));
@@ -1204,6 +1306,8 @@
     const ev = evaluate(L, P, S.cfg);
     S.evals.set(id, ev);
     if (onPage) renderCard(card, L, ev);
+    const d = ev.m && S.deals.find((x) => x.saleId === id);
+    if (d) Object.assign(d, { profitC: ev.m.profitC, marginPct: ev.m.marginPct, refC: ev.m.refC, basis: ev.m.basis, ls: ev.m.ls, nowTier: ev.tier });
     maybeAlert(L, ev);
     if (ev.tier === 'sure') scheduleConsider(L.saleId);
   }
@@ -1389,6 +1493,7 @@
     if (opened.length >= S.cfg.maxTabsPer10Min) return;
     opened.push(now);
     store.set('tabs.opened', opened);
+    if (d.realName) S.lsAsked.set(d.realName, now);
     openTab(d.url, false);
   }
 
@@ -1432,7 +1537,7 @@
     persistAlerted();
     const m = ev.m;
     const d = {
-      t: Date.now(), tier: ev.tier, saleId: L.saleId, name: L.name || '(page only) ' + (L.title || ''),
+      t: Date.now(), tier: ev.tier, saleId: L.saleId, name: L.name || '(page only) ' + (L.title || ''), realName: L.name || null,
       priceC: L.priceCents, profitC: m ? m.profitC : null, marginPct: m ? m.marginPct : null,
       discountPct: m ? m.discountPct : L.spDiscount != null ? -L.spDiscount : null,
       refC: m ? m.refC : null, basis: m ? m.basis : null, vol7: m ? m.vol7 : null, url: itemUrl(L), reasons: ev.reasons,
@@ -1520,14 +1625,29 @@
     const L = S.listings.get(saleId);
     if (!L || !isLeader()) return;
     const ev = evaluate(L, P, S.cfg);
-    if (ev.tier !== 'sure') return;
+    if (ev.tier !== 'sure') {
+      if (S.lsWait.has(saleId)) {
+        S.lsWait.delete(saleId);
+        addLog(L, ev, S.cfg.buyMode, 'skipped', 'latest sales: not a sure deal any more (' + ev.reasons.slice(0, 2).join('; ') + ')');
+      }
+      return;
+    }
     const cfg = S.cfg;
     if (!cfg.autobuyEnabled || B.killed) return;
     const mode = cfg.buyMode;
     const kind = mode === 'live' ? 'live' : mode === 'rehearsal' ? 'rehearsal' : 'dry';
     const now = Date.now();
     const reason = checkGuards(L, ev, cfg, loadAttempts(kind), now, { killed: B.killed, busy: B.busy, pricingAgeMin: pricingAgeMin() });
-    if (reason) { addLog(L, ev, mode, 'skipped', reason); return; }
+    if (reason) { addLog(L, ev, mode, 'skipped', reason); S.lsWait.delete(saleId); return; }
+    if (cfg.autobuyNeedsLastSales && !ev.m.ls) {
+      const until = S.lsWait.get(saleId);
+      if (until == null) { S.lsWait.set(saleId, now + cfg.lastSalesWaitSec * 1000); requestLastSales(L); return; }
+      if (now < until) return; // tick() calls again when the sales arrive
+      S.lsWait.delete(saleId);
+      addLog(L, ev, mode, 'skipped', 'latest sales not read within ' + cfg.lastSalesWaitSec + ' s (item tab blocked or closed?)');
+      return;
+    }
+    S.lsWait.delete(saleId);
     if (mode === 'dry') {
       const card = S.cardsBySale.get(saleId);
       const onPage = !!(card && card.isConnected);
@@ -1901,7 +2021,7 @@ a{color:#58a6ff;text-decoration:none}
 
   function renderDeals() {
     const E = UI.els;
-    const key = S.deals.map((d) => d.t + ':' + d.saleId + ':' + d.tier + ':' + onPage(d.saleId)).join(',');
+    const key = S.deals.map((d) => d.t + ':' + d.saleId + ':' + d.tier + ':' + onPage(d.saleId) + ':' + d.profitC + ':' + (d.ls ? d.ls.at : '')).join(',');
     if (E.dealsBox.__spdsKey === key) return;
     E.dealsBox.__spdsKey = key;
     if (!S.deals.length) { E.dealsBox.replaceChildren(h('div', { class: 'muted' }, 'No deals yet. Deals and sure deals show up here.')); return; }
@@ -1911,7 +2031,8 @@ a{color:#58a6ff;text-decoration:none}
       h('td', null, d.url ? itemLink(d.url, d.name, d.reasons.join('\n')) : d.name,
         d.url && !isExactUrl(d.url) ? h('span', { class: 'muted', title: 'No offer id known: the link opens the item page, which can show another seller. Use find.' }, ' (item page)') : null),
       h('td', null, eur(d.priceC)),
-      h('td', null, d.profitC != null ? eur(d.profitC) + ' ' + pct(d.marginPct) : pct(d.discountPct)),
+      h('td', { title: d.basis ? 'Resale reference: ' + d.basis : '' }, d.profitC != null ? eur(d.profitC) + ' ' + pct(d.marginPct) : pct(d.discountPct),
+        d.ls ? h('div', { class: 'muted' }, 'last ' + d.ls.n + ': med ' + eur(d.ls.med) + ', low ' + eur(d.ls.low)) : null),
       h('td', null,
         d.url ? h('button', { title: 'Open the listing in a new tab', on: { click: () => openTab(d.url, true) } }, 'open') : null,
         onPage(d.saleId) ? h('button', { title: 'Scroll to the card on this page', on: { click: () => S.cardsBySale.get(d.saleId).scrollIntoView({ block: 'center' }) } }, 'find') : null)));
@@ -2024,6 +2145,14 @@ a{color:#58a6ff;text-decoration:none}
       if (loadBuyState()) continueBuy();
     }
     leaderTick();
+    if (isMarketPage()) {
+      syncLastSales();
+      for (const [id, until] of S.lsWait) {
+        const L = S.listings.get(id);
+        const has = L && L.name && salesSummary(P.ls[L.name], S.cfg, Date.now());
+        if (has || Date.now() >= until) { buyQueue.push(id); drainBuyQueue(); }
+      }
+    }
     const ackAt = store.get('alarm.ackAt', 0);
     if (A.since && ackAt > A.since) ackLocal();
     if (isMarketPage() || isCartPage() || loadBuyState()) mountPanel();
@@ -2058,6 +2187,8 @@ a{color:#58a6ff;text-decoration:none}
   function boot() {
     startDiagnostics();
     checkOpenedOffer();
+    readLastSales();
+    P.ls = store.get('lastSales', {});
     injectCss();
     leaderTick();
     if (isMarketPage() || isCartPage() || loadBuyState()) mountPanel();

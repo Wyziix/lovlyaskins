@@ -44,7 +44,8 @@ the alarm everywhere. Item pages and other Skinport pages don't show the panel.
    (`/v1/sales/history` and `/v1/items`, EUR) and caches them in Tampermonkey storage.
    No Steam requests and no per-item rate limits.
 3. **Resale reference** = the lowest of: 7-day median sale, 24h median sale (when there
-   were enough sales), and the cheapest other listing of the same item.
+   were enough sales), the cheapest other listing of the same item, and the median of the
+   item's **latest sales** (see below).
 4. **Net profit** = (reference − undercut) − Skinport seller fee − buffers − what you pay.
    All maths runs in whole cents.
 5. **Tiers.** Each card gets a badge; non-deals are hidden. See the rules below.
@@ -85,6 +86,18 @@ own shown discount (*Page-only alert at Skinport discount %*), after a 6-second 
 in the badge tooltip.
 
 Safety: while sales data is missing, or card prices can't be read, nothing is hidden.
+
+## Latest sales
+
+Skinport's item page has a *Latest sales* list (the last 10 sales: date, float, price).
+When a deal shows up, the tab the scanner opens reads that list and hands it to the
+scanning tab, which then recalculates the deal with the median of those sales. The Deals
+list shows `last 10: med €X, low €Y`, and the badge tooltip shows median, low, high and
+over how many days they sold.
+
+With *Check latest sales before buying* on (default), auto-buy waits for that list (up to
+20 s) and only buys if the deal still passes. If the item tab can't be read in time, the
+deal is skipped and logged. Latest sales are reused for 12 hours.
 
 ## Auto-buy modes
 
@@ -134,6 +147,9 @@ Settings saved by an older version are raised to the new minimums on first load
 | Reference: 24h median sale | on | Median Skinport sale, last 24 h. |
 | Min 24h sales to use 24h median | 3 | Below this, the 24h median is ignored. |
 | Reference: lowest other listing | on | Cheapest other listing of the same item. Refreshed every 5 min, so it can be a bit stale. |
+| Reference: median of the latest sales | on | From the item page's *Latest sales* list. |
+| Latest sales to use | 10 | |
+| Reuse latest sales for (hours) | 12 | |
 | Reference: Skinport suggested price | off | Skinport's "reference price" shown on cards. |
 
 ### What to show
@@ -156,6 +172,8 @@ Settings saved by an older version are raised to the new minimums on first load
 | Min price / Max price (€) | 5 / 150 | Auto-buy price range. |
 | Max drop of 7d median vs 30d % | 5 | "Not falling" rule. |
 | Max trade-lock days | 8 | 0 = only instant items. |
+| Check latest sales before buying | on | Waits for the item page's latest sales; buys only if the deal still passes. |
+| Wait for latest sales (s) | 20 | Skipped if not read in time. |
 | Never auto-buy | `Doppler` | Still alerts, never buys. Doppler phases share one market name, so their reference price is unreliable. |
 
 ### Buyer and limits
@@ -209,6 +227,8 @@ checkout page), *Success message*.
   when the deal price is on the page, a red one when it isn't (another seller's offer);
   then use **find** in the scanner tab. Deals with no known offer id say *(item page)*.
 
+- Skinport locks `XMLHttpRequest`, so data the site loads that way can't be read. The
+  live websocket feed and the page itself still work.
 - **Not yet confirmed on the real site.** The network format, card links and button
   texts are based on Skinport's public docs and your screenshot. If the health box shows
   errors, run `tools/skinport-capture.user.js` (see below) and send the file.
@@ -220,7 +240,7 @@ checkout page), *Success message*.
 
 ## Tests
 
-- `node tests/run-tests.js`: 59 unit tests (fees, reference, tiers, guards, decoding, CSV).
+- `node tests/run-tests.js`: 62 unit tests (fees, reference, tiers, guards, decoding, CSV).
 - `tests/test.html`: the same tests in a browser (open the file).
 - `node tests/e2e-fake-site.js`: runs the script on a fake Skinport-like page (needs
   `npm i ws` and Playwright): hiding, badges, alerts, opened tabs, mute, dry-run,

@@ -119,7 +119,11 @@ function startServer() {
     if (/\/item\//.test(req.url)) {
       const id = (/\/item\/[^/?#]+\/(\d+)/.exec(req.url) || [])[1];
       const s = [A, B, C, D, E, F].find((x) => String(x.saleId) === id);
-      return html('<!doctype html><title>item</title><h1>' + (s ? s.marketName : 'Item') + '</h1><div>' + (s ? euro(s.salePrice) : '99,00 €') + '</div>');
+      // "Latest sales" like Skinport's item page; prices come from localStorage['fake.sales'] (euros, | separated)
+      const rows = "<div class=\"ItemHistory\"><ul><li class=\"ItemHistory-link\">Sales history</li><li class=\"ItemHistory-link active\">Latest sales</li></ul><div class=\"ItemHistoryList\"></div></div>" +
+        "<script>setTimeout(() => { const l = document.querySelector('.ItemHistoryList'); (localStorage['fake.sales'] || '19|19.5|20|18.8|19.2').split('|').forEach((p, i) => {" +
+        " const r = document.createElement('div'); r.className = 'ItemHistoryList-row'; r.innerHTML = '<div class=\"ItemHistoryList-col\"><a class=\"ItemHistoryList-link\" href=\"#\">Dec ' + (19 - i) + ', 2026 8:20 AM</a></div><div class=\"ItemHistoryList-col\">Field-Tested 0.2' + i + '</div><div class=\"ItemHistoryList-col\">€' + Number(p).toFixed(2) + '</div>'; l.appendChild(r); }); }, 800);</script>";
+      return html('<!doctype html><title>' + (s ? s.marketHashName : 'Item') + ' - Counter-Strike 2 - Skinport</title><h1>' + (s ? s.marketName : 'Item') + '</h1><div>' + (s ? euro(s.salePrice) : '99,00 €') + '</div>' + rows);
     }
     return html('<!doctype html><title>blank</title>');
   });
@@ -138,6 +142,8 @@ const check = (name, cond, extra) => { console.log((cond ? 'PASS ' : 'FAIL ') + 
 
 async function scenario(browser, base, name, gmSeed, extraLocal, fn) {
   console.log('\n== ' + name);
+  // older scenarios test the buyer without the latest-sales check (covered by its own scenarios)
+  gmSeed = Object.assign({}, gmSeed, { cfg: Object.assign({ autobuyNeedsLastSales: false }, gmSeed.cfg) });
   const ctx = await browser.newContext({ viewport: { width: 1300, height: 900 }, deviceScaleFactor: process.env.SHOT ? 2 : 1 });
   await ctx.addInitScript(GM_STUBS);
   // the helper page /blank (used to seed storage) must not run the userscript
@@ -348,6 +354,38 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     check('rehearsal-ok for A', (g.log || []).some((e) => e.result === 'rehearsal-ok' && e.saleId === '1001'), g.log);
     check('cart holds A only', (await page.textContent('#items')) === 'Redline 10,00 €');
     check('pay NOT clicked', (await page.evaluate(() => localStorage.paidClicks || '0')) === '0');
+  });
+
+  for (const [label, prices, expectBuy] of [['latest sales confirm the deal -> would-buy', '19|19.5|20|18.8|19.2', true], ['latest sales are low -> skipped', '13|12.5|13.2|12.9|13', false]]) {
+    await scenario(browser, base, 'dry-run with latest-sales check: ' + label, { cfg: { autobuyNeedsLastSales: true } }, { 'fake.sales': prices }, async (page) => {
+      await page.waitForFunction(() => document.querySelector('a[href$="/1001"]'), null, { timeout: 8000 });
+      await page.waitForTimeout(2500);
+      const g0 = await gm(page);
+      check('no buy decision before the latest sales are read', !(g0.log || []).some((e) => e.saleId === '1001'), g0.log);
+      const tabA = (await tabs(page)).find((x) => /\/1001#/.test(x.url));
+      check('item tab for A was opened', !!tabA, await tabs(page));
+      const p2 = await page.context().newPage();
+      await p2.goto(tabA.url);
+      await page.waitForTimeout(5000);
+      const g = await gm(page);
+      const ls = g.lastSales && g.lastSales['AK-47 | Redline (Field-Tested)'];
+      check('item tab stored 5 latest sales under the market name', ls && ls.sales.length === 5 && ls.sales[0].f === 0.2, ls);
+      const log = (g.log || []).filter((e) => e.saleId === '1001');
+      if (expectBuy) check('would-buy after the check', log.length === 1 && log[0].result === 'would-buy', log);
+      else {
+        check('skipped with a latest-sales reason', log.length === 1 && log[0].result === 'skipped' && /latest sales/.test(log[0].note), log);
+        check('badge no longer SURE', !(await badge(page, 1001) || '').startsWith('SURE'), await badge(page, 1001));
+      }
+      check('deals list shows latest sales', /last 5: med/.test(await panelText(page)));
+      await p2.close();
+    });
+  }
+
+  await scenario(browser, base, 'dry-run with latest-sales check: item tab never loads -> skipped after the wait', { cfg: { autobuyNeedsLastSales: true, lastSalesWaitSec: 3 } }, null, async (page) => {
+    await page.waitForFunction(() => document.querySelector('a[href$="/1001"]'), null, { timeout: 8000 });
+    await page.waitForTimeout(7000);
+    const log = ((await gm(page)).log || []).filter((e) => e.saleId === '1001');
+    check('skipped: latest sales not read in time', log.length === 1 && log[0].result === 'skipped' && /not read within 3 s/.test(log[0].note), log);
   });
 
   await scenario(browser, base, 'switching to live without a rehearsal is refused', { cfg: {} }, null, async (page) => {

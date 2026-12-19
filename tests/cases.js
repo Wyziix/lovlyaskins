@@ -165,6 +165,33 @@
       const L = C.normalizeListing({ saleId: 5, marketHashName: 'X', salePrice: 600, url: 'x', link: 'https://skinport.com/item/x/5' }, 'ws', 'listed', Date.now());
       eq(L.exactUrl, 'https://skinport.com/item/x/5');
     });
+    t('parseSalesRows: Skinport "Latest sales" rows', () => {
+      const r = C.parseSalesRows([
+        { date: 'Dec 19, 2026 8:20 AM', info: 'Factory New 0.034 - Fade 80.6%', price: '€170.00' },
+        { date: '19 дек. 2026 г., 08:20', info: 'Прямо с завода 0,031', price: '207,54 €' },
+        { date: 'x', info: '', price: 'no price' },
+      ]);
+      eq(r.length, 2);
+      eq(r[0].p, 17000); eq(r[0].f, 0.034); ok(r[0].t > 0);
+      eq(r[1].p, 20754); eq(r[1].f, 0.031); eq(r[1].t, null);
+    });
+    t('salesSummary: median, low, freshness, minimum count', () => {
+      const now = Date.now();
+      const e = (ps, age) => ({ at: now - (age || 0), sales: ps.map((p, i) => ({ t: now - i * 3600e3, p })) });
+      const sm = C.salesSummary(e([1500, 1300, 1700, 1400]), cfg, now);
+      eq(sm.med, 1450); eq(sm.low, 1300); eq(sm.high, 1700); eq(sm.n, 4);
+      eq(C.salesSummary(e([1500, 1300]), cfg, now), null);
+      eq(C.salesSummary(e([1500, 1300, 1700], 13 * 3600e3), cfg, now), null);
+    });
+    t('evaluate: low latest sales turn a sure deal into a skip', () => {
+      const now = Date.now();
+      const ls = (p) => ({ 'AK-47 | Redline (Field-Tested)': { at: now, sales: [p, p, p, p, p].map((x) => ({ t: now, p: x })) } });
+      const d = (p) => Object.assign(data(hist(2000, 20, 2000)), { ls: ls(p) });
+      eq(C.evaluate(listing(), d(1900), cfg).tier, 'sure');
+      const r = C.evaluate(listing(), d(1300), cfg);
+      eq(r.m.refC, 1300); ok(/last 5 sales/.test(r.m.basis), r.m.basis); ok(r.tier !== 'sure', r);
+      eq(C.evaluate(listing(), d(1300), C.sanitizeCfg({ useLastSales: false })).tier, 'sure');
+    });
     t('evaluate: small discount -> hide', () => {
       eq(C.evaluate(listing({ priceCents: 1900 }), data(hist(2000, 20, 2000)), cfg).tier, 'hide');
     });
