@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Skinport Deal Scanner
 // @namespace    lovlyaskins
-// @version      1.1.6
+// @version      1.1.7
 // @description  Scans Skinport CS2 listings live, hides non-deals, alarms on deals, auto-buys only "sure" deals (dry-run by default). Profit is computed for reselling on Skinport.
 // @match        https://skinport.com/*
 // @run-at       document-start
@@ -24,7 +24,7 @@
    * 1. CONFIG
    * ===================================================================== */
 
-  const VERSION = '1.1.6';
+  const VERSION = '1.1.7';
 
   const DEFAULTS = {
     cfgVersion: 2,
@@ -44,6 +44,8 @@
     // what to show
     minPriceToShow: 5,
     alertDiscountPct: 28, // hard minimum for alerts AND auto-buy
+    minDiscountBSPct: 34, // Battle-Scarred sells slowly: needs a bigger discount
+    minDiscountWWPct: 28, // Well-Worn
     alertMinVolume7d: 3,
     fallbackAlertSpDiscountPct: 28,
     blacklist: '',
@@ -102,6 +104,8 @@
     ['What to show', [
       ['minPriceToShow', 'Min price to consider (€)', 'num', 'Anything cheaper is hidden. 5 = Skinport\'s minimum order, so one item can be bought alone.'],
       ['alertDiscountPct', 'Min discount % vs resale reference (alerts and auto-buy)', 'num', '28 = nothing alerts or gets bought unless it is 28% or more under the reference.'],
+      ['minDiscountBSPct', 'Min discount % for Battle-Scarred', 'num', 'Very worn skins are hard to resell, so they need a bigger discount. Used for alerts and auto-buy.'],
+      ['minDiscountWWPct', 'Min discount % for Well-Worn', 'num', 'Same for Well-Worn. The higher of this and the general minimum is used.'],
       ['alertMinVolume7d', 'Min Skinport sales in 7 days for an alert', 'num', 'Items that rarely sell have unreliable medians and cause junk alerts.'],
       ['fallbackAlertSpDiscountPct', 'Page-only alert at Skinport discount %', 'num', 'Used only when listing data could not be read and the card shows just Skinport\'s own discount.'],
       ['blacklist', 'Blacklist (hide completely)', 'text', 'Parts of item names, separated by |. Example: Sticker |Graffiti'],
@@ -231,16 +235,39 @@
     return Math.max(0, (t - now) / 864e5);
   }
 
+  // Exterior from a market name or card text (English and Russian Skinport).
+  function wearOf(text) {
+    const t = String(text || '');
+    if (/battle-scarred|закал[её]нн\S* в боях/i.test(t)) return 'bs';
+    if (/well-worn|поношенн/i.test(t)) return 'ww';
+    return null;
+  }
+  // Discount the listing needs, in % (positive number): the general minimum, raised for worn exteriors.
+  function minDiscountFor(L, cfg, base) {
+    const w = L.name ? wearOf(L.name) : L.exterior;
+    let d = base;
+    if (w === 'bs') d = Math.max(d, cfg.minDiscountBSPct);
+    if (w === 'ww') d = Math.max(d, cfg.minDiscountWWPct);
+    return d;
+  }
+
+  // All money amounts in a text, in currency units. "#14951" pattern numbers are ignored.
+  function moniesIn(text) {
+    const t = String(text || '').replace(/[#№]\s?\d+/g, ' ');
+    const re = /€[ \u00a0]?\d[\d \u00a0.,]*\d|€[ \u00a0]?\d|\d[\d \u00a0.,]*[ \u00a0]?€/g;
+    const out = [];
+    let m;
+    while ((m = re.exec(t))) { const v = parseMoney(m[0]); if (v != null) out.push(v); }
+    return out;
+  }
+
   // Card text -> price, Skinport discount, reference, float, lock. Text is the card's text nodes joined by spaces.
   function parseCardText(text) {
-    const out = { priceCents: null, refCents: null, spDiscount: null, wear: null, lockDays: null };
+    const out = { priceCents: null, refCents: null, spDiscount: null, wear: null, lockDays: null, exterior: wearOf(text) };
     // Charms and some items show a pattern number like "#14951" right before the price.
     // Without this, "#14951 €0.09" reads as €14951.
     const t = String(text || '').replace(/[#№]\s?\d+/g, ' ');
-    const moneyRe = /€[ \u00a0]?\d[\d \u00a0.,]*\d|€[ \u00a0]?\d|\d[\d \u00a0.,]*[ \u00a0]?€/g;
-    const monies = [];
-    let m;
-    while ((m = moneyRe.exec(t))) { const v = parseMoney(m[0]); if (v != null) monies.push(v); }
+    const monies = moniesIn(t);
     if (monies.length) out.priceCents = toCents(monies[0]);
     if (monies.length > 1) out.refCents = toCents(monies[1]);
     const d = /[-−–]\s?(\d{1,2})\s?%/.exec(t);
@@ -299,7 +326,7 @@
     if (bl) { r.reasons.push('blacklisted: ' + bl); return r; }
     if (L.priceCents < toCents(cfg.minPriceToShow)) { r.reasons.push('under min price'); return r; }
     if (!L.name) {
-      if (L.spDiscount != null && L.spDiscount >= cfg.fallbackAlertSpDiscountPct) {
+      if (L.spDiscount != null && L.spDiscount >= minDiscountFor(L, cfg, cfg.fallbackAlertSpDiscountPct)) {
         r.tier = 'alert';
         r.reasons.push('page-only: Skinport shows -' + L.spDiscount + '%');
       } else r.reasons.push('page-only data (no market name)');
@@ -320,7 +347,8 @@
     if (m.marginPct < cfg.autobuyMinMarginPct) fails.push('margin ' + pct(m.marginPct) + ' < ' + cfg.autobuyMinMarginPct + '%');
     if (m.profitC < toCents(cfg.autobuyMinProfit)) fails.push('profit ' + eur(m.profitC) + ' < ' + eur(toCents(cfg.autobuyMinProfit)));
     if (!(m.vol7 >= cfg.minVolume7d)) fails.push('7d sales ' + m.vol7 + ' < ' + cfg.minVolume7d);
-    if (m.discountPct > -cfg.alertDiscountPct) fails.push('discount ' + pct(m.discountPct) + ' not at least -' + cfg.alertDiscountPct + '%');
+    const minDisc = minDiscountFor(L, cfg, cfg.alertDiscountPct);
+    if (m.discountPct > -minDisc) fails.push('discount ' + pct(m.discountPct) + ' not at least -' + minDisc + '%');
     if (L.priceCents < toCents(cfg.minOrder)) fails.push('under Skinport minimum order ' + eur(toCents(cfg.minOrder)));
     if (L.priceCents < toCents(cfg.autobuyMinPrice) || L.priceCents > toCents(cfg.autobuyMaxPrice)) fails.push('price outside auto-buy range');
     if (m.m7 > 0 && m.m30 > 0) {
@@ -335,7 +363,7 @@
     if (L.currency && L.currency !== cfg.currency) fails.push('currency ' + L.currency + ' is not ' + cfg.currency);
     if (!fails.length) { r.tier = 'sure'; r.reasons.push('passes every auto-buy rule'); return r; }
     r.reasons = fails;
-    const dealLike = m.discountPct <= -cfg.alertDiscountPct;
+    const dealLike = m.discountPct <= -minDisc;
     if (dealLike && m.vol7 >= cfg.alertMinVolume7d) r.tier = 'alert';
     else if (dealLike) r.reasons.unshift('too few sales for an alert (' + m.vol7 + ' in 7d)');
     return r;
@@ -496,6 +524,12 @@
     for (const k of ['saleId', 'sale_id', 'id', 'itemId', 'item_id', 'assetId', 'assetid', 'productId']) {
       if (o[k] != null && /^[1-9]\d*$/.test(String(o[k])) && String(o[k]) !== String(id) && !altIds.includes(String(o[k]))) altIds.push(String(o[k]));
     }
+    // Any field holding a link to this exact offer ("/item/<slug>/<id>").
+    let exactUrl = null;
+    for (const k of Object.keys(o)) {
+      const v = o[k];
+      if (typeof v === 'string' && v.length < 400 && /\/item\/[^\s"?#/]+\/\d+/.test(v)) { exactUrl = v; break; }
+    }
     const um = typeof url === 'string' ? /\/(\d+)\/?$/.exec(url) : null;
     if (um && um[1] !== String(id) && !altIds.includes(um[1])) altIds.push(um[1]);
     return {
@@ -508,6 +542,7 @@
       wear: wear != null && isFinite(Number(wear)) ? Number(wear) : null,
       lockDays: lockDaysFrom(lv, now),
       url: typeof url === 'string' ? url : null,
+      exactUrl,
       currency: typeof o.currency === 'string' ? o.currency : null,
       sold: /sold|remov|delist|cancel/i.test(eventType || '') || /sold/i.test(String(o.saleStatus || '')),
       source,
@@ -583,7 +618,7 @@
 
   const Core = {
     VERSION, DEFAULTS, SCHEMA, sanitizeCfg, migrateCfg, toCents, eur, parseMoney, splitList, listHit, textMatches, containsAny,
-    lockDaysFrom, parseCardText, metrics, resaleRef, evaluate, dayKey, checkGuards, toU8, msgpackDecode,
+    lockDaysFrom, parseCardText, wearOf, moniesIn, metrics, resaleRef, evaluate, dayKey, checkGuards, toU8, msgpackDecode,
     decodeFrame, normalizeListing, extractListings, compactItems, compactHistory, toCSV, parseHotkey, hotkeyMatches,
   };
   if (typeof module === 'object' && module && module.exports) { module.exports = Core; return; }
@@ -1012,13 +1047,51 @@
     return null;
   }
 
+  // Link to the listing. Skinport card links are "/item/<slug>" (the item page, which can show
+  // another seller's offer), so prefer a link that carries this sale's id. The "#spds-<id>-<cents>"
+  // tag lets the opened tab check that it shows the deal's price.
   function itemUrl(L) {
-    if (L.href) { try { return new URL(L.href, location.origin).toString(); } catch (_) { /* fall through */ } }
-    if (L.url) {
-      if (/^https?:/.test(L.url)) return L.url;
-      return 'https://skinport.com/item/' + L.url.replace(/^\/?(item\/)?/, '').replace(/\/$/, '') + (/\/\d+$/.test(L.url) ? '' : '/' + L.saleId);
+    const abs = (u) => { try { return new URL(u, location.origin).toString(); } catch (_) { return null; } };
+    let u = null;
+    if (L.exactUrl) u = abs(L.exactUrl);
+    else if (L.href && saleIdFromHref(L.href)) u = abs(L.href);
+    else if (L.source !== 'dom' && L.saleId) {
+      const sl = slugOf(L.url) || slugOf(L.href);
+      if (sl) u = location.origin + '/item/' + sl + '/' + L.saleId;
     }
-    return null;
+    if (!u && L.href) u = abs(L.href);
+    if (!u && L.url && /^https?:/.test(L.url)) u = L.url;
+    if (!u) return null;
+    return L.priceCents != null ? u.replace(/#.*$/, '') + '#spds-' + encodeURIComponent(L.saleId) + '-' + L.priceCents : u;
+  }
+  const isExactUrl = (u) => /\/item\/[^#?]+\/\d+(?:[?#]|$)/.test(u || '');
+
+  // Runs in a tab the scanner opened: warn when the page doesn't show the deal's price.
+  function checkOpenedOffer() {
+    const m = /#spds-([^-]+)-(\d+)$/.exec(location.hash);
+    if (!m || isMarketPage()) return;
+    const want = Number(m[2]);
+    const t0 = Date.now();
+    const iv = setInterval(() => {
+      const txt = document.body ? document.body.innerText : '';
+      const found = moniesIn(txt).some((v) => Math.abs(toCents(v) - want) <= 1);
+      if (found || Date.now() - t0 > 15000) { clearInterval(iv); offerBanner(found, want); }
+    }, 1000);
+  }
+  function offerBanner(ok, want) {
+    const b = document.createElement('div');
+    b.id = 'spds-offer';
+    b.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:2147483646;padding:8px 12px;border-radius:6px;' +
+      'font:600 13px system-ui,sans-serif;color:#fff;box-shadow:0 2px 10px rgba(0,0,0,.4);background:' + (ok ? '#0b8a3e' : '#b62324');
+    b.textContent = ok ? 'Deal price ' + eur(want) + ' is on this page.'
+      : 'This page does not show the deal price ' + eur(want) + '. It is probably another seller\'s offer. Use "find" in the scanner tab to click the real card.';
+    const x = document.createElement('button');
+    x.textContent = '×';
+    x.style.cssText = 'margin-left:10px;background:none;border:0;color:#fff;font-size:16px;cursor:pointer';
+    x.onclick = () => b.remove();
+    b.appendChild(x);
+    document.body.appendChild(b);
+    if (ok) setTimeout(() => b.remove(), 6000);
   }
 
   function scanCards() {
@@ -1030,7 +1103,10 @@
       if (!card || seen.has(card)) continue;
       seen.add(card);
       cards++;
-      const href = a.getAttribute('href');
+      let href = a.getAttribute('href');
+      if (!saleIdFromHref(href)) {
+        for (const x of card.querySelectorAll('a[href*="/item/"]')) { const hx = x.getAttribute('href'); if (saleIdFromHref(hx)) { href = hx; break; } }
+      }
       const raw = saleIdFromHref(href);
       const prev = CARDS.get(card);
       const key = raw ? S.alias.get(raw) || raw : matchBySlug(card, href, prev) || 'href:' + href;
@@ -1067,6 +1143,7 @@
     const d = parseCardText(cardText(card));
     L.domPriceCents = d.priceCents;
     if (d.spDiscount != null) L.spDiscount = d.spDiscount;
+    if (d.exterior) L.exterior = d.exterior;
     if (L.source === 'dom') {
       L.priceCents = d.priceCents;
       L.lockDays = d.lockDays;
@@ -1831,7 +1908,8 @@ a{color:#58a6ff;text-decoration:none}
     const rows = S.deals.map((d) => h('tr', null,
       h('td', null, hhmm(d.t)),
       h('td', { class: 't-' + d.tier }, d.tier === 'sure' ? 'SURE' : 'DEAL'),
-      h('td', null, d.url ? itemLink(d.url, d.name, d.reasons.join('\n')) : d.name),
+      h('td', null, d.url ? itemLink(d.url, d.name, d.reasons.join('\n')) : d.name,
+        d.url && !isExactUrl(d.url) ? h('span', { class: 'muted', title: 'No offer id known: the link opens the item page, which can show another seller. Use find.' }, ' (item page)') : null),
       h('td', null, eur(d.priceC)),
       h('td', null, d.profitC != null ? eur(d.profitC) + ' ' + pct(d.marginPct) : pct(d.discountPct)),
       h('td', null,
@@ -1979,6 +2057,7 @@ a{color:#58a6ff;text-decoration:none}
 
   function boot() {
     startDiagnostics();
+    checkOpenedOffer();
     injectCss();
     leaderTick();
     if (isMarketPage() || isCartPage() || loadBuyState()) mountPanel();

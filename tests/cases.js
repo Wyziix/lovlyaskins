@@ -143,6 +143,28 @@
       eq(keep.alertDiscountPct, 35); eq(keep.autobuyMinPrice, 8);
       eq(C.migrateCfg({ cfgVersion: 2, minPriceToShow: 1 }).minPriceToShow, 1);
     });
+    t('wearOf: English and Russian exteriors', () => {
+      eq(C.wearOf('AK-47 | Redline (Battle-Scarred)'), 'bs');
+      eq(C.wearOf('Закалённое в боях Штурмовая винтовка'), 'bs');
+      eq(C.wearOf('M4A4 | Howl (Well-Worn)'), 'ww');
+      eq(C.wearOf('AWP | Asiimov (Field-Tested)'), null);
+    });
+    t('evaluate: Battle-Scarred needs -34%, others -28%', () => {
+      const bs = (p) => C.evaluate(listing({ priceCents: p, name: 'AK-47 | Redline (Battle-Scarred)' }), ({ hist: { 'AK-47 | Redline (Battle-Scarred)': hist(2000, 20, 2000) }, items: {} }), cfg);
+      eq(bs(1400).tier, 'hide');
+      ok(bs(1400).reasons.some((x) => /-34%/.test(x)), bs(1400).reasons);
+      eq(bs(1320).tier, 'sure');
+      eq(C.evaluate(listing({ priceCents: 1400 }), data(hist(2000, 20, 2000)), cfg).tier, 'sure');
+    });
+    t('evaluate: page-only Battle-Scarred card needs -34% on Skinport discount', () => {
+      const L = (d) => ({ saleId: 'x', name: null, source: 'dom', priceCents: 1000, spDiscount: d, exterior: 'bs' });
+      eq(C.evaluate(L(30), data(hist(2000, 20, 2000)), cfg).tier, 'hide');
+      eq(C.evaluate(L(35), data(hist(2000, 20, 2000)), cfg).tier, 'alert');
+    });
+    t('normalizeListing: keeps a link to the exact offer', () => {
+      const L = C.normalizeListing({ saleId: 5, marketHashName: 'X', salePrice: 600, url: 'x', link: 'https://skinport.com/item/x/5' }, 'ws', 'listed', Date.now());
+      eq(L.exactUrl, 'https://skinport.com/item/x/5');
+    });
     t('evaluate: small discount -> hide', () => {
       eq(C.evaluate(listing({ priceCents: 1900 }), data(hist(2000, 20, 2000)), cfg).tier, 'hide');
     });

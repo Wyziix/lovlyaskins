@@ -115,6 +115,12 @@ function startServer() {
     if (req.url.startsWith('/mockapi/v1/items')) return json(ITEMS);
     if (req.url.startsWith('/ru/market')) return html(MARKET);
     if (req.url.startsWith('/ru/cart')) return html(CART);
+    // item page: with an offer id it shows that offer; without, another seller's cheaper-looking offer
+    if (/\/item\//.test(req.url)) {
+      const id = (/\/item\/[^/?#]+\/(\d+)/.exec(req.url) || [])[1];
+      const s = [A, B, C, D, E, F].find((x) => String(x.saleId) === id);
+      return html('<!doctype html><title>item</title><h1>' + (s ? s.marketName : 'Item') + '</h1><div>' + (s ? euro(s.salePrice) : '99,00 €') + '</div>');
+    }
     return html('<!doctype html><title>blank</title>');
   });
   const wss = new WebSocketServer({ server });
@@ -180,7 +186,7 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     check('no page-only alert when network data exists', !n.some((x) => /page only/.test(x)), n);
     const tb = await tabs(page);
     check('opened background tabs for A, C, D (sure + deals)', tb.length === 3 && tb.every((x) => !x.active) &&
-      tb.some((x) => /\/item\/ak-47-redline-field-tested-?\/1001$/.test(x.url)) && tb.some((x) => /\/1003$/.test(x.url)) && tb.some((x) => /\/1004$/.test(x.url)), tb);
+      tb.some((x) => /\/item\/ak-47-redline-field-tested-?\/1001(#|$)/.test(x.url)) && tb.some((x) => /\/1003(#|$)/.test(x.url)) && tb.some((x) => /\/1004(#|$)/.test(x.url)), tb);
     if (process.env.SHOT) await page.screenshot({ path: process.env.SHOT });
     const panel = await panelText(page);
     check('panel shows DRY-RUN, ARMED, ALARM', /DRY-RUN/.test(panel) && /ARMED/.test(panel) && /ALARM/.test(panel), panel.slice(0, 200));
@@ -194,7 +200,7 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     await page.waitForTimeout(300);
     const after = await tabs(page);
     check('deal "open" button and name link open via Tampermonkey (active tab, no window.open)',
-      after.length === before + 2 && after.slice(-2).every((x) => x.active) && /\/1004$/.test(after[after.length - 2].url) && /\/1003$/.test(after[after.length - 1].url) && page.context().pages().length === 1, after);
+      after.length === before + 2 && after.slice(-2).every((x) => x.active) && /\/1004(#|$)/.test(after[after.length - 2].url) && /\/1003(#|$)/.test(after[after.length - 1].url) && page.context().pages().length === 1, after);
     check('"find" only for deals with a card on the page',
       (await page.locator('#spds-host tr', { hasText: 'Glock-18' }).getByRole('button', { name: 'find' }).count()) === 0 &&
       (await page.locator('#spds-host tr', { hasText: 'Printstream' }).getByRole('button', { name: 'find' }).count()) === 1);
@@ -318,6 +324,20 @@ const badge = (page, id) => page.evaluate((id) => { const a = document.querySele
     check('no "never matches" error', !/never matches/.test(panel), panel.slice(0, 400));
     check('data-matched counts cards', /data-matched [1-9]/.test(panel), panel.slice(0, 400));
     const wb = ((await gm(page)).log || []).filter((e) => e.result === 'would-buy');
+    const tb = await tabs(page);
+    const tabA = tb.find((x) => /ak-47-redline/.test(x.url));
+    check('opened tab for A links the exact offer, not the bare item page', tabA && /\/item\/ak-47-redline-field-tested-\/1001#spds-1001-1000$/.test(tabA.url), tb);
+    check('deals list does not mark A as "(item page)"', !/Redline[^|]*\(item page\)/.test(panel));
+    if (tabA) {
+      const p2 = await page.context().newPage();
+      await p2.goto(tabA.url);
+      await p2.waitForSelector('#spds-offer', { timeout: 8000 });
+      check('opened offer page: green "deal price is on this page"', /Deal price €10\.00 is on this page/.test(await p2.textContent('#spds-offer')));
+      await p2.goto(tabA.url.replace(/\/1001#/, '#'));
+      await p2.waitForSelector('#spds-offer', { timeout: 20000 });
+      check('bare item page: red "another seller" warning', /does not show the deal price €10\.00/.test(await p2.textContent('#spds-offer')));
+      await p2.close();
+    }
     check('would-buy for A with card on page', wb.length === 1 && wb[0].saleId === '1001' && /card on page: yes, page price matches/.test(wb[0].note), wb);
   });
 

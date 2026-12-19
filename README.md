@@ -64,7 +64,7 @@ Net profit €5.91, margin 59.1%. At default settings, a 15% margin needs a pric
 ## Tiers
 
 **SURE (auto-buy)**: every rule must pass:
-- price at least *Min discount %* (28) under the resale reference
+- price at least *Min discount %* (28; Battle-Scarred 34) under the resale reference
 - price at least *Skinport minimum order* (€5): Skinport refuses checkouts under €5
 - net margin ≥ *Min net margin %* and net profit ≥ *Min net profit*
 - Skinport sales in 7 days ≥ *Min Skinport sales in 7 days*
@@ -141,6 +141,8 @@ Settings saved by an older version are raised to the new minimums on first load
 |---|---|---|
 | Min price to consider (€) | 5 | Cheaper listings are hidden. €5 is Skinport's minimum order. |
 | Min discount % (alerts and auto-buy) | 28 | Nothing alerts or gets bought unless the price is at least this far under the resale reference. |
+| Min discount % for Battle-Scarred | 34 | Very worn skins resell slowly, so they need more. |
+| Min discount % for Well-Worn | 28 | Same for Well-Worn. The higher of this and the general minimum counts. |
 | Min Skinport sales in 7 days for an alert | 3 | Cuts junk alerts on items that rarely sell. 0 = off. |
 | Page-only alert at Skinport discount % | 28 | Only used when listing data couldn't be read from the network. |
 | Blacklist | empty | Name parts separated by `\|`; matches are hidden completely. Example: `Sticker \|Graffiti`. |
@@ -202,6 +204,11 @@ checkout page), *Success message*.
 
 ## Known limits
 
+- Skinport card links are `/item/<name>` without the offer id. Opened tabs use
+  `/item/<name>/<sale id>` built from the network data. The opened tab shows a green banner
+  when the deal price is on the page, a red one when it isn't (another seller's offer);
+  then use **find** in the scanner tab. Deals with no known offer id say *(item page)*.
+
 - **Not yet confirmed on the real site.** The network format, card links and button
   texts are based on Skinport's public docs and your screenshot. If the health box shows
   errors, run `tools/skinport-capture.user.js` (see below) and send the file.
@@ -213,7 +220,7 @@ checkout page), *Success message*.
 
 ## Tests
 
-- `node tests/run-tests.js`: 55 unit tests (fees, reference, tiers, guards, decoding, CSV).
+- `node tests/run-tests.js`: 59 unit tests (fees, reference, tiers, guards, decoding, CSV).
 - `tests/test.html`: the same tests in a browser (open the file).
 - `node tests/e2e-fake-site.js`: runs the script on a fake Skinport-like page (needs
   `npm i ws` and Playwright): hiding, badges, alerts, opened tabs, mute, dry-run,
